@@ -114,6 +114,7 @@ export async function executeJobCoreWithTimeout(
   }
 
   const runAbortController = new AbortController();
+  const deadlineAtMs = Date.now() + jobTimeoutMs;
   let timeoutId: NodeJS.Timeout | undefined;
   let activeExecution: CronAgentExecutionStarted | undefined;
   const timeoutMarker = Symbol("cron-timeout");
@@ -138,6 +139,7 @@ export async function executeJobCoreWithTimeout(
   };
   const corePromise = executeJobCore(state, job, runAbortController.signal, {
     onExecutionStarted: deferTimeoutUntilExecutionStart ? onExecutionStarted : undefined,
+    deadlineAtMs,
   });
   if (!deferTimeoutUntilExecutionStart) {
     startTimeout();
@@ -1336,6 +1338,7 @@ export async function executeJobCore(
   abortSignal?: AbortSignal,
   options?: {
     onExecutionStarted?: (info?: CronAgentExecutionStarted) => void;
+    deadlineAtMs?: number;
   },
 ): Promise<
   CronRunOutcome &
@@ -1498,6 +1501,7 @@ async function executeDetachedCronJob(
   resolveAbortError: () => { status: "error"; error: string },
   options?: {
     onExecutionStarted?: (info?: CronAgentExecutionStarted) => void;
+    deadlineAtMs?: number;
   },
 ): Promise<
   CronRunOutcome &
@@ -1533,6 +1537,7 @@ async function executeDetachedCronJob(
     message: job.payload.message,
     abortSignal,
     onExecutionStarted: options?.onExecutionStarted,
+    deadlineAtMs: options?.deadlineAtMs,
   });
 
   if (abortSignal?.aborted) {

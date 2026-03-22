@@ -100,6 +100,7 @@ export type CronServiceDeps = {
     message: string;
     abortSignal?: AbortSignal;
     onExecutionStarted?: (info?: CronAgentExecutionStarted) => void;
+    deadlineAtMs?: number;
   }) => Promise<
     {
       summary?: string;
