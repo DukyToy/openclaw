@@ -13,6 +13,7 @@ import { isDangerousHostInheritedEnvVarName } from "../infra/host-env-security.j
 import { findPathKey, mergePathPrepend } from "../infra/path-prepend.js";
 import { enqueueSystemEvent } from "../infra/system-events.js";
 import { scopedHeartbeatWakeOptions } from "../routing/session-key.js";
+import { isCronRunSessionKey, isSubagentSessionKey } from "../sessions/session-key-utils.js";
 import type { ProcessSession } from "./bash-process-registry.js";
 import type { ExecToolDetails } from "./bash-tools.exec-types.js";
 import type { BashSandboxConfig } from "./bash-tools.shared.js";
@@ -344,14 +345,19 @@ function maybeNotifyOnExit(session: ProcessSession, status: "completed" | "faile
     deliveryContext: session.notifyDeliveryContext,
     trusted: false,
   });
-  requestHeartbeat(
-    scopedHeartbeatWakeOptions(sessionKey, {
-      source: "exec-event",
-      intent: "event",
-      reason: "exec-event",
-      coalesceMs: 0,
-    }),
-  );
+  // Subagent and cron-run sessions receive exec results via process poll;
+  // the heartbeat would fall back to the main session and cause spurious
+  // wake-ups.
+  if (!isSubagentSessionKey(sessionKey) && !isCronRunSessionKey(sessionKey)) {
+    requestHeartbeat(
+      scopedHeartbeatWakeOptions(sessionKey, {
+        source: "exec-event",
+        intent: "event",
+        reason: "exec-event",
+        coalesceMs: 0,
+      }),
+    );
+  }
 }
 
 export function createApprovalSlug(id: string) {
@@ -428,14 +434,19 @@ export function emitExecSystemEvent(
     deliveryContext: opts.deliveryContext,
     trusted: false,
   });
-  requestHeartbeat(
-    scopedHeartbeatWakeOptions(sessionKey, {
-      source: "exec-event",
-      intent: "event",
-      reason: "exec-event",
-      coalesceMs: 0,
-    }),
-  );
+  // Subagent and cron-run sessions receive exec results via process poll;
+  // the heartbeat would fall back to the main session and cause spurious
+  // wake-ups.
+  if (!isSubagentSessionKey(sessionKey) && !isCronRunSessionKey(sessionKey)) {
+    requestHeartbeat(
+      scopedHeartbeatWakeOptions(sessionKey, {
+        source: "exec-event",
+        intent: "event",
+        reason: "exec-event",
+        coalesceMs: 0,
+      }),
+    );
+  }
 }
 
 export { renderExecUpdateText } from "./bash-tools.exec-output.js";
