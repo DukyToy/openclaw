@@ -211,10 +211,13 @@ export async function createModelSelectionState(params: {
     parentSessionKey,
     defaultProvider,
   });
-  // Skip stored session model override only when an explicit heartbeat.model
-  // was resolved. Heartbeat runs without heartbeat.model should still inherit
-  // the regular session/parent model override behavior.
-  const skipStoredOverride = params.hasResolvedHeartbeatModelOverride === true;
+  // Skip stored session model override when an explicit heartbeat.model was
+  // resolved, or when an image model override was applied for this turn.
+  // Heartbeat runs without heartbeat.model should still inherit the regular
+  // session/parent model override behavior.
+  const skipStoredOverride =
+    params.hasResolvedHeartbeatModelOverride === true ||
+    params.hasAppliedImageModelOverride === true;
 
   if (storedOverride?.model && !skipStoredOverride) {
     const normalizedStoredOverride = normalizeModelRef(
@@ -228,7 +231,19 @@ export async function createModelSelectionState(params: {
     }
   }
 
-  if (sessionEntry && sessionStore && sessionKey && sessionEntry.authProfileOverride) {
+  // When an image model override switched providers (e.g., anthropic -> openai),
+  // skip auth profile cleanup since the provider change was automatic, not a user directive.
+  const skipAuthProfileReset =
+    params.hasAppliedImageModelOverride === true &&
+    normalizeProviderId(provider) !== normalizeProviderId(defaultProvider);
+
+  if (
+    sessionEntry &&
+    sessionStore &&
+    sessionKey &&
+    sessionEntry.authProfileOverride &&
+    !skipAuthProfileReset
+  ) {
     const { ensureAuthProfileStore } = await import("../../agents/auth-profiles.runtime.js");
     const store = ensureAuthProfileStore(undefined, {
       allowKeychainPrompt: false,
