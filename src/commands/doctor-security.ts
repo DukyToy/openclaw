@@ -7,6 +7,7 @@ import { hasConfiguredSecretInput } from "../config/types.secrets.js";
 import { resolveGatewayAuthTokenSourceConflict } from "../gateway/auth-token-source-conflict.js";
 import { resolveGatewayAuth } from "../gateway/auth.js";
 import { isLoopbackHost, resolveGatewayBindHost } from "../gateway/net.js";
+import { isTruthyEnvValue } from "../infra/env.js";
 import { resolveExecPolicyScopeSnapshot } from "../infra/exec-approvals-effective.js";
 import { loadExecApprovals, type ExecAsk, type ExecSecurity } from "../infra/exec-approvals.js";
 import { resolveDmAllowState } from "../security/dm-policy-shared.js";
@@ -222,7 +223,7 @@ export async function noteSecurityWarnings(cfg: OpenClawConfig) {
     "  Docs: https://docs.openclaw.ai/gateway/remote",
   ];
 
-  if (isExposed) {
+  if (isExposed && !isTruthyEnvValue(process.env.OPENCLAW_IGNORE_BIND_WARNING)) {
     if (!hasSharedSecret) {
       const authFixLines =
         resolvedAuth.mode === "password"
