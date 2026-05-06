@@ -552,15 +552,24 @@ export async function getReplyFromConfig(
     provider = storedModelOverride.provider ?? defaultProvider;
     model = storedModelOverride.model;
   }
-  if (!hasResolvedHeartbeatModelOverride && !hasAppliedImageModelOverride && !hasSessionModelOverride && channelModelOverride) {
-    const resolved = resolveModelRefFromString({
-      raw: channelModelOverride.model,
-      defaultProvider,
-      aliasIndex,
-    });
-    if (resolved) {
-      provider = resolved.ref.provider;
-      model = resolved.ref.model;
+  if (!hasResolvedHeartbeatModelOverride && !hasSessionModelOverride && channelModelOverride) {
+    if (hasAppliedImageModelOverride) {
+      // Channel model override is blocked to preserve the vision-capable model
+      // selected for image processing. This prevents a user-configured text-only
+      // model from silently clobbering the image model override.
+      defaultRuntime.log?.(
+        `[image-model-switch] Channel model override for ${channelModelOverride.channel} blocked to preserve image model ${provider}/${model}`,
+      );
+    } else {
+      const resolved = resolveModelRefFromString({
+        raw: channelModelOverride.model,
+        defaultProvider,
+        aliasIndex,
+      });
+      if (resolved) {
+        provider = resolved.ref.provider;
+        model = resolved.ref.model;
+      }
     }
   }
 
