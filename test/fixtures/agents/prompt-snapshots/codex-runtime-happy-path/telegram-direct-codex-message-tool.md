@@ -213,8 +213,8 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the 
     "roughTokens": 158
   },
   "dynamicToolsJson": {
-    "chars": 49649,
-    "roughTokens": 12413
+    "chars": 49073,
+    "roughTokens": 12269
   },
   "openClawDeveloperInstructions": {
     "chars": 4999,
@@ -225,8 +225,8 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the 
     "roughTokens": 6913
   },
   "totalWithDynamicToolsJson": {
-    "chars": 77302,
-    "roughTokens": 19326
+    "chars": 76726,
+    "roughTokens": 19182
   },
   "userInputText": {
     "chars": 370,
@@ -699,6 +699,10 @@ Full JSON: `codex-dynamic-tools.telegram-direct.json`
           "type": "string"
         },
         "endTime": {
+          "type": "string"
+        },
+        "eventId": {
+          "description": "Scheduled event id for event-edit and event-delete.",
           "type": "string"
         },
         "eventName": {
