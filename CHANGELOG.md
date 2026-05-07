@@ -130,6 +130,7 @@ Docs: https://docs.openclaw.ai
 
 ### Fixes
 
+- Approvals: interpolate the request id into the chat fallback `Reply with: /approve <id> ...` line in both the exec and plugin approval forwarders so owners can copy-paste the command directly instead of seeing a literal `<id>` placeholder. Thanks @itsuzef.
 - Anthropic: reject uppercase provider-prefixed forward-compat model ids locally instead of sending malformed dynamic ids upstream. Fixes #73715.
 - OpenAI/embeddings: pass configured output dimensionality through single and batched embedding requests so memory embedding indexes can request smaller vectors. Fixes #55126.
 - CLI/infer: normalize HEIC/HEIF image files to JPEG before model-run requests, avoiding providers that reject Apple image container formats. Fixes #50081.
