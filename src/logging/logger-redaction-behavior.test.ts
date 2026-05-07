@@ -71,6 +71,34 @@ describe("file log redaction", () => {
     expect(content).not.toContain(secret);
   });
 
+  it("honors logging redaction opt-out for structured file log fields", () => {
+    const logPath = logPathTracker.nextPath();
+    const configPath = logPathTracker.nextPath();
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        logging: {
+          redactSensitive: "off",
+        },
+      }),
+    );
+    process.env.OPENCLAW_CONFIG_PATH = configPath;
+    setLoggerOverride({ level: "info", file: logPath });
+
+    getLogger().info({
+      token: "token-value-1234567890",
+      access: "ya29.fake-access-token-with-enough-length",
+      password: "abcd-efgh-ijkl-mnop",
+      message: `Authorization: Bearer ${secret}`,
+    });
+
+    const content = fs.readFileSync(logPath, "utf8");
+    expect(content).toContain("token-value-1234567890");
+    expect(content).toContain("ya29.fake-access-token-with-enough-length");
+    expect(content).toContain("abcd-efgh-ijkl-mnop");
+    expect(content).toContain(secret);
+  });
+
   it("uses logging.file from the active config path", () => {
     const logPath = logPathTracker.nextPath();
     const configPath = logPathTracker.nextPath();

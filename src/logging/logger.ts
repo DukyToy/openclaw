@@ -518,6 +518,7 @@ export function isFileLogLevelEnabled(level: LogLevel): boolean {
 function buildLogger(settings: ResolvedSettings): TsLogger<LogObj> {
   const logger = new TsLogger<LogObj>({
     name: "openclaw",
+    maskValuesOfKeys: [],
     minLevel: levelToMinLevel(settings.level),
     type: "hidden", // no ansi formatting
   });
@@ -552,8 +553,11 @@ function buildLogger(settings: ResolvedSettings): TsLogger<LogObj> {
       const time = formatTimestamp(logObj.date ?? new Date(), { style: "long" });
       const traceFields = buildTraceFileLogFields(logObj as TsLogRecord);
       const structuredFields = buildStructuredFileLogFields(logObj as TsLogRecord);
+      const record = { ...logObj, time, ...structuredFields, ...traceFields };
       const line = redactSensitiveText(
-        JSON.stringify(redactSecrets({ ...logObj, time, ...structuredFields, ...traceFields })),
+        JSON.stringify(
+          readLoggingConfig()?.redactSensitive === "off" ? record : redactSecrets(record),
+        ),
       );
       const payload = `${line}\n`;
       const payloadBytes = Buffer.byteLength(payload, "utf8");
