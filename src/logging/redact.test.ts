@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   getDefaultRedactPatterns,
+  redactSecrets,
   redactSensitiveFieldValue,
   redactSensitiveLines,
   redactSensitiveText,
@@ -324,6 +325,23 @@ describe("redactSensitiveText", () => {
     expect(output).toBe("r8_ABC…stuv");
   });
 
+  it("masks OAuth, JWT, and app-specific token shapes", () => {
+    const input = [
+      "ya29.fake-access-token-with-enough-length",
+      "1//0fake-refresh-token-with-enough-length",
+      "eyJheaderabcd.eyJpayloadabcd.signatureabcd123456",
+      "abcd-efgh-ijkl-mnop",
+    ].join(" ");
+    const output = redactSensitiveText(input, {
+      mode: "tools",
+      patterns: defaults,
+    });
+    expect(output).not.toContain("ya29.fake-access-token");
+    expect(output).not.toContain("1//0fake-refresh-token");
+    expect(output).not.toContain("eyJheaderabcd.eyJpayloadabcd.signatureabcd123456");
+    expect(output).not.toContain("abcd-efgh-ijkl-mnop");
+  });
+
   it("skips redaction when mode is off", () => {
     const input = "OPENAI_API_KEY=sk-1234567890abcdef";
     const output = redactSensitiveText(input, {
@@ -371,6 +389,33 @@ describe("redactSensitiveText", () => {
 
     expect(resolved.patterns).toHaveLength(1);
     expect(resolved.patterns[0]).toBe(pattern);
+  });
+});
+
+describe("redactSecrets", () => {
+  it("redacts nested structured payloads before JSON persistence", () => {
+    const input = {
+      plugin: {
+        config: {
+          apiKey: "AIzaSyD-very-real-looking-google-api-key-123",
+          access: "ya29.fake-access-token-with-enough-length",
+          refresh: "1//0fake-refresh-token-with-enough-length",
+        },
+      },
+      transcript: [
+        {
+          text: "jwt eyJheaderabcd.eyJpayloadabcd.signatureabcd123456 and abcd-efgh-ijkl-mnop",
+        },
+      ],
+    };
+
+    const output = redactSecrets(input);
+    const serialized = JSON.stringify(output);
+    expect(serialized).not.toContain("AIzaSyD-very-real-looking");
+    expect(serialized).not.toContain("ya29.fake-access-token");
+    expect(serialized).not.toContain("1//0fake-refresh-token");
+    expect(serialized).not.toContain("eyJheaderabcd.eyJpayloadabcd.signatureabcd123456");
+    expect(serialized).not.toContain("abcd-efgh-ijkl-mnop");
   });
 });
 
