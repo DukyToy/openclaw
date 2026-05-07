@@ -9,6 +9,7 @@ Docs: https://docs.openclaw.ai
 ### Fixes
 
 - Feishu: auto-thread `message(action="send")` replies inside the topic when the active session is group_topic or group_topic_sender, and propagate `replyInThread` through text, card, and media outbound adapters so topic-scoped sessions no longer post at the group root. Fixes #74903. (#77151) Thanks @ai-hpc.
+- Memory-core/Dreaming: write a deterministic fallback `DREAMS.md` diary entry when dream narrative generation times out or returns no assistant text, so successful phase runs no longer leave the Dream Diary stale. Fixes #74639 and #72546. Thanks @a-m-a-r-a.
 
 ## 2026.5.9
 
