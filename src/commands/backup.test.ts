@@ -152,11 +152,13 @@ describe("backup commands", () => {
     const externalWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-workspace-"));
     const configPath = path.join(tempHome.home, "custom-config.json");
     const backupDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-backups-"));
-    let capturedManifest: {
-      assets: Array<{ kind: string; archivePath: string }>;
-    } | null = null;
+    const capturedManifest: {
+      current: { assets: Array<{ kind: string; archivePath: string }> } | null;
+    } = { current: null };
     let capturedEntryPaths: string[] = [];
-    let capturedOnWriteEntry: ((entry: { path: string }) => void) | null = null;
+    const capturedOnWriteEntry: {
+      current: ((entry: { path: string }) => void) | null;
+    } = { current: null };
     try {
       process.env.OPENCLAW_CONFIG_PATH = configPath;
       await fs.writeFile(
@@ -193,11 +195,11 @@ describe("backup commands", () => {
           options: { file: string; onWriteEntry?: (entry: { path: string }) => void },
           entryPaths: string[],
         ) => {
-          capturedManifest = JSON.parse(await fs.readFile(entryPaths[0], "utf8")) as {
+          capturedManifest.current = JSON.parse(await fs.readFile(entryPaths[0], "utf8")) as {
             assets: Array<{ kind: string; archivePath: string }>;
           };
           capturedEntryPaths = entryPaths;
-          capturedOnWriteEntry = options.onWriteEntry ?? null;
+          capturedOnWriteEntry.current = options.onWriteEntry ?? null;
           await fs.writeFile(options.file, "archive-bytes", "utf8");
         },
       );
@@ -210,15 +212,15 @@ describe("backup commands", () => {
       expect(result.archivePath).toBe(
         path.join(backupDir, `${buildBackupArchiveRoot(nowMs)}.tar.gz`),
       );
-      expect(capturedManifest).toEqual(expect.objectContaining({ assets: expect.any(Array) }));
-      expect(capturedOnWriteEntry).toEqual(expect.any(Function));
-      if (capturedManifest === null || capturedOnWriteEntry === null) {
+      expect(capturedManifest.current).toEqual(
+        expect.objectContaining({ assets: expect.any(Array) }),
+      );
+      expect(capturedOnWriteEntry.current).toEqual(expect.any(Function));
+      if (capturedManifest.current === null || capturedOnWriteEntry.current === null) {
         throw new Error("Expected backup manifest and archive entry callback");
       }
-      const manifest = capturedManifest as unknown as {
-        assets: Array<{ kind: string; archivePath: string }>;
-      };
-      const onWriteEntry = capturedOnWriteEntry as unknown as (entry: { path: string }) => void;
+      const manifest = capturedManifest.current;
+      const onWriteEntry = capturedOnWriteEntry.current;
       expect(manifest.assets).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ kind: "state" }),
