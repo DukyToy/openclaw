@@ -314,7 +314,21 @@
       "kind": "html-attribute",
       "name": "aria-label",
       "path": "ui/src/ui/chat/session-controls.ts",
+      "text": "Chat session"
+    },
+    {
+      "count": 1,
+      "kind": "html-attribute",
+      "name": "aria-label",
+      "path": "ui/src/ui/chat/session-controls.ts",
       "text": "Chat thinking level"
+    },
+    {
+      "count": 1,
+      "kind": "html-attribute",
+      "name": "aria-label",
+      "path": "ui/src/ui/chat/session-controls.ts",
+      "text": "Filter sessions by agent"
     },
     {
       "count": 1,
@@ -1421,6 +1435,13 @@
       "name": "title",
       "path": "ui/src/ui/views/channels.telegram.ts",
       "text": "Telegram"
+    },
+    {
+      "count": 1,
+      "kind": "html-text",
+      "name": "text",
+      "path": "ui/src/ui/views/channels.ts",
+      "text": "Refreshing channel status in the background; showing the last successful snapshot."
     },
     {
       "count": 1,
