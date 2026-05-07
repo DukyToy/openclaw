@@ -45,8 +45,8 @@ type OAuthProfileSecretPayload = {
   version: typeof OAUTH_PROFILE_SECRET_VERSION;
   profileId: string;
   provider: string;
-  access: string;
-  refresh: string;
+  access?: string;
+  refresh?: string;
   idToken?: string;
 };
 
@@ -127,12 +127,9 @@ function resolveOAuthProfileSecretRef(params: {
   };
 }
 
-function hasInlineOAuthSecrets(credential: OAuthCredential): boolean {
-  return (
-    typeof credential.access === "string" &&
-    credential.access.trim().length > 0 &&
-    typeof credential.refresh === "string" &&
-    credential.refresh.trim().length > 0
+function hasInlineOAuthTokenMaterial(credential: OAuthCredential): boolean {
+  return [credential.access, credential.refresh, credential.idToken].some(
+    (value) => typeof value === "string" && value.trim().length > 0,
   );
 }
 
@@ -147,7 +144,7 @@ function persistOAuthProfileSecrets(params: {
         agentDir: params.agentDir,
         profileId: params.profileId,
       });
-  if (!hasInlineOAuthSecrets(params.credential)) {
+  if (!hasInlineOAuthTokenMaterial(params.credential)) {
     return isOAuthProfileSecretRef(params.credential.oauthRef)
       ? params.credential.oauthRef
       : undefined;
@@ -158,8 +155,12 @@ function persistOAuthProfileSecrets(params: {
     version: OAUTH_PROFILE_SECRET_VERSION,
     profileId: params.profileId,
     provider: params.credential.provider,
-    access: params.credential.access,
-    refresh: params.credential.refresh,
+    ...(typeof params.credential.access === "string" && params.credential.access.trim()
+      ? { access: params.credential.access }
+      : {}),
+    ...(typeof params.credential.refresh === "string" && params.credential.refresh.trim()
+      ? { refresh: params.credential.refresh }
+      : {}),
     ...(typeof params.credential.idToken === "string" && params.credential.idToken
       ? { idToken: params.credential.idToken }
       : {}),
@@ -179,18 +180,21 @@ function omitInlineOAuthSecrets(params: {
   credential: OAuthCredential;
 }): AuthProfileCredential {
   const oauthRef = persistOAuthProfileSecrets(params);
+  if (!oauthRef) {
+    return params.credential;
+  }
   const sanitized = { ...params.credential } as Record<string, unknown>;
   delete sanitized.access;
   delete sanitized.refresh;
   delete sanitized.idToken;
-  if (oauthRef) {
-    sanitized.oauthRef = oauthRef;
-  }
+  sanitized.oauthRef = oauthRef;
   return sanitized as AuthProfileCredential;
 }
 
 function hasInlinePersistableOAuthSecrets(credential: AuthProfileCredential): boolean {
-  return shouldPersistOAuthWithoutInlineSecrets(credential) && hasInlineOAuthSecrets(credential);
+  return (
+    shouldPersistOAuthWithoutInlineSecrets(credential) && hasInlineOAuthTokenMaterial(credential)
+  );
 }
 
 function parseCredentialEntry(
@@ -741,21 +745,32 @@ function coerceOAuthProfileSecretPayload(raw: unknown): OAuthProfileSecretPayloa
   if (
     record.version !== OAUTH_PROFILE_SECRET_VERSION ||
     typeof record.profileId !== "string" ||
-    typeof record.provider !== "string" ||
-    typeof record.access !== "string" ||
-    record.access.trim().length === 0 ||
-    typeof record.refresh !== "string" ||
-    record.refresh.trim().length === 0
+    typeof record.provider !== "string"
   ) {
+    return null;
+  }
+  const access =
+    typeof record.access === "string" && record.access.trim().length > 0
+      ? record.access
+      : undefined;
+  const refresh =
+    typeof record.refresh === "string" && record.refresh.trim().length > 0
+      ? record.refresh
+      : undefined;
+  const idToken =
+    typeof record.idToken === "string" && record.idToken.trim().length > 0
+      ? record.idToken
+      : undefined;
+  if (!access && !refresh && !idToken) {
     return null;
   }
   return {
     version: OAUTH_PROFILE_SECRET_VERSION,
     profileId: record.profileId,
     provider: record.provider,
-    access: record.access,
-    refresh: record.refresh,
-    ...(typeof record.idToken === "string" && record.idToken ? { idToken: record.idToken } : {}),
+    ...(access ? { access } : {}),
+    ...(refresh ? { refresh } : {}),
+    ...(idToken ? { idToken } : {}),
   };
 }
 
@@ -774,10 +789,10 @@ function resolvePersistedOAuthSecrets(
   }
   return {
     ...credential,
-    access: secret.access,
-    refresh: secret.refresh,
+    ...(secret.access ? { access: secret.access } : {}),
+    ...(secret.refresh ? { refresh: secret.refresh } : {}),
     ...(secret.idToken ? { idToken: secret.idToken } : {}),
-  };
+  } as OAuthCredential;
 }
 
 function resolvePersistedOAuthProfileSecrets(store: AuthProfileStore): AuthProfileStore {
@@ -838,7 +853,10 @@ export function loadPersistedAuthProfileStore(
     ...store,
     ...mergeAuthProfileState(coerceAuthProfileState(raw), loadPersistedAuthProfileState(agentDir)),
   };
-  if (options?.rewriteInlineOAuthSecrets !== false) {
+  if (
+    options?.rewriteInlineOAuthSecrets === true &&
+    process.env.OPENCLAW_AUTH_STORE_READONLY !== "1"
+  ) {
     try {
       rewritePersistedInlineOAuthSecrets({ authPath, raw, store: merged, agentDir });
     } catch (err) {

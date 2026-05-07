@@ -7,10 +7,12 @@ import { resolveAuthStorePath } from "./paths.js";
 import { promoteAuthProfileInOrder } from "./profiles.js";
 import {
   clearRuntimeAuthProfileStoreSnapshots,
+  findPersistedAuthProfileCredential,
   loadAuthProfileStoreForRuntime,
   loadAuthProfileStoreWithoutExternalProfiles,
   saveAuthProfileStore,
 } from "./store.js";
+import type { AuthProfileStore } from "./types.js";
 
 function readPersistedAgentTree(agentDir: string): string {
   const chunks: string[] = [];
@@ -105,6 +107,134 @@ describe("promoteAuthProfileInOrder", () => {
         delete process.env.OPENCLAW_STATE_DIR;
       } else {
         process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves access-only openai-codex oauth credentials when persisting refs", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-profile-access-only-"));
+    const agentDir = path.join(stateDir, "agents", "main", "agent");
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+    try {
+      fs.mkdirSync(agentDir, { recursive: true });
+      const profileId = "openai-codex:default";
+      const expires = Date.now() + 60 * 60 * 1000;
+      saveAuthProfileStore(
+        {
+          version: AUTH_STORE_VERSION,
+          profiles: {
+            [profileId]: {
+              type: "oauth",
+              provider: "openai-codex",
+              access: "access-only-token",
+              expires,
+            } as AuthProfileStore["profiles"][string],
+          },
+        },
+        agentDir,
+        { filterExternalAuthProfiles: false },
+      );
+
+      const persisted = JSON.parse(fs.readFileSync(resolveAuthStorePath(agentDir), "utf8")) as {
+        profiles: Record<string, Record<string, unknown>>;
+      };
+      const credential = persisted.profiles[profileId];
+      expect(credential).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        expires,
+        oauthRef: {
+          source: "openclaw-credentials",
+          provider: "openai-codex",
+          id: expect.any(String),
+        },
+      });
+      expect(credential).not.toHaveProperty("access");
+      expect(credential).not.toHaveProperty("refresh");
+      expect(JSON.stringify(persisted)).not.toContain("access-only-token");
+
+      clearRuntimeAuthProfileStoreSnapshots();
+      expect(
+        loadAuthProfileStoreWithoutExternalProfiles(agentDir).profiles[profileId],
+      ).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        access: "access-only-token",
+      });
+    } finally {
+      if (previousStateDir === undefined) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not rewrite inline openai-codex oauth secrets from read-only lookup paths", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-profile-readonly-"));
+    const agentDir = path.join(stateDir, "agents", "main", "agent");
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    const previousReadOnly = process.env.OPENCLAW_AUTH_STORE_READONLY;
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+    try {
+      fs.mkdirSync(agentDir, { recursive: true });
+      const profileId = "openai-codex:default";
+      const expires = Date.now() + 60 * 60 * 1000;
+      fs.writeFileSync(
+        resolveAuthStorePath(agentDir),
+        `${JSON.stringify(
+          {
+            version: AUTH_STORE_VERSION,
+            profiles: {
+              [profileId]: {
+                type: "oauth",
+                provider: "openai-codex",
+                access: "readonly-access-token",
+                refresh: "readonly-refresh-token",
+                expires,
+              },
+            },
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      const before = fs.readFileSync(resolveAuthStorePath(agentDir), "utf8");
+
+      expect(findPersistedAuthProfileCredential({ agentDir, profileId })).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        access: "readonly-access-token",
+        refresh: "readonly-refresh-token",
+      });
+      expect(fs.readFileSync(resolveAuthStorePath(agentDir), "utf8")).toBe(before);
+
+      process.env.OPENCLAW_AUTH_STORE_READONLY = "1";
+      clearRuntimeAuthProfileStoreSnapshots();
+      expect(
+        loadAuthProfileStoreForRuntime(agentDir, { externalCli: { mode: "none" } }).profiles[
+          profileId
+        ],
+      ).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        access: "readonly-access-token",
+        refresh: "readonly-refresh-token",
+      });
+      expect(fs.readFileSync(resolveAuthStorePath(agentDir), "utf8")).toBe(before);
+    } finally {
+      if (previousStateDir === undefined) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+      if (previousReadOnly === undefined) {
+        delete process.env.OPENCLAW_AUTH_STORE_READONLY;
+      } else {
+        process.env.OPENCLAW_AUTH_STORE_READONLY = previousReadOnly;
       }
       fs.rmSync(stateDir, { recursive: true, force: true });
     }
