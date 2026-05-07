@@ -5,16 +5,29 @@ import { describe, expect, it } from "vitest";
 import { AUTH_STORE_VERSION } from "./constants.js";
 import { resolveAuthStorePath } from "./paths.js";
 import { promoteAuthProfileInOrder } from "./profiles.js";
-import {
-  clearRuntimeAuthProfileStoreSnapshots,
-  loadAuthProfileStoreForRuntime,
-  loadAuthProfileStoreWithoutExternalProfiles,
-  saveAuthProfileStore,
-} from "./store.js";
+import { loadAuthProfileStoreForRuntime, saveAuthProfileStore } from "./store.js";
+
+function readPersistedAgentTree(agentDir: string): string {
+  const chunks: string[] = [];
+  const visit = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const entryPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        visit(entryPath);
+        continue;
+      }
+      if (entry.isFile()) {
+        chunks.push(fs.readFileSync(entryPath, "utf8"));
+      }
+    }
+  };
+  visit(agentDir);
+  return chunks.join("\n");
+}
 
 describe("promoteAuthProfileInOrder", () => {
-  it("omits inline openai-codex oauth secrets from persisted auth profiles", () => {
-    const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-profile-secrets-"));
+  it("omits inline openai-codex oauth secrets from persisted auth profile files", () => {
+    const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-profile-metadata-"));
     try {
       const profileId = "openai-codex:default";
       const expires = Date.now() + 60 * 60 * 1000;
@@ -52,8 +65,9 @@ describe("promoteAuthProfileInOrder", () => {
         accountId: "acct-local",
         chatgptPlanType: "plus",
         oauthRef: {
-          source: "openclaw-auth-profile-secrets",
-          id: expect.any(String),
+          source: "external-cli",
+          provider: "openai-codex",
+          id: profileId,
         },
       });
       expect(credential).not.toHaveProperty("access");
@@ -62,17 +76,10 @@ describe("promoteAuthProfileInOrder", () => {
       expect(JSON.stringify(persisted)).not.toContain("local-access-token");
       expect(JSON.stringify(persisted)).not.toContain("local-refresh-token");
       expect(JSON.stringify(persisted)).not.toContain("local-id-token");
-
-      clearRuntimeAuthProfileStoreSnapshots();
-      expect(
-        loadAuthProfileStoreWithoutExternalProfiles(agentDir).profiles[profileId],
-      ).toMatchObject({
-        type: "oauth",
-        provider: "openai-codex",
-        access: "local-access-token",
-        refresh: "local-refresh-token",
-        idToken: "local-id-token",
-      });
+      const persistedAgentTree = readPersistedAgentTree(agentDir);
+      expect(persistedAgentTree).not.toContain("local-access-token");
+      expect(persistedAgentTree).not.toContain("local-refresh-token");
+      expect(persistedAgentTree).not.toContain("local-id-token");
     } finally {
       fs.rmSync(agentDir, { recursive: true, force: true });
     }

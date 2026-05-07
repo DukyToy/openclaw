@@ -17,7 +17,8 @@ export type OAuthCredentials = {
 };
 
 export type OAuthCredentialRef = {
-  source: "openclaw-auth-profile-secrets";
+  source: "external-cli";
+  provider: "openai-codex";
   id: string;
 };
 
