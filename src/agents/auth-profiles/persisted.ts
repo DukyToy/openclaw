@@ -32,6 +32,7 @@ type CredentialRejectReason = "non_object" | "invalid_type" | "missing_provider"
 type RejectedCredentialEntry = { key: string; reason: CredentialRejectReason };
 
 const AUTH_PROFILE_TYPES = new Set<AuthProfileCredential["type"]>(["api_key", "oauth", "token"]);
+const REDACTED_OAUTH_TOKEN_PROVIDER_IDS = new Set(["openai-codex"]);
 
 function normalizeSecretBackedField(params: {
   entry: Record<string, unknown>;
@@ -60,6 +61,23 @@ function normalizeRawCredentialEntry(raw: Record<string, unknown>): Partial<Auth
   normalizeSecretBackedField({ entry, valueField: "key", refField: "keyRef" });
   normalizeSecretBackedField({ entry, valueField: "token", refField: "tokenRef" });
   return entry as Partial<AuthProfileCredential>;
+}
+
+function shouldPersistOAuthWithoutInlineSecrets(
+  credential: AuthProfileCredential,
+): credential is OAuthCredential {
+  return (
+    credential.type === "oauth" &&
+    REDACTED_OAUTH_TOKEN_PROVIDER_IDS.has(normalizeProviderId(credential.provider))
+  );
+}
+
+function omitInlineOAuthSecrets(credential: OAuthCredential): AuthProfileCredential {
+  const sanitized = { ...credential } as Record<string, unknown>;
+  delete sanitized.access;
+  delete sanitized.refresh;
+  delete sanitized.idToken;
+  return sanitized as AuthProfileCredential;
 }
 
 function parseCredentialEntry(
@@ -515,6 +533,9 @@ export function buildPersistedAuthProfileSecretsStore(
         const sanitized = { ...credential } as Record<string, unknown>;
         delete sanitized.token;
         return [[profileId, sanitized]];
+      }
+      if (shouldPersistOAuthWithoutInlineSecrets(credential)) {
+        return [[profileId, omitInlineOAuthSecrets(credential)]];
       }
       return [[profileId, credential]];
     }),
