@@ -5,7 +5,12 @@ import { describe, expect, it } from "vitest";
 import { AUTH_STORE_VERSION } from "./constants.js";
 import { resolveAuthStorePath } from "./paths.js";
 import { promoteAuthProfileInOrder } from "./profiles.js";
-import { loadAuthProfileStoreForRuntime, saveAuthProfileStore } from "./store.js";
+import {
+  clearRuntimeAuthProfileStoreSnapshots,
+  loadAuthProfileStoreForRuntime,
+  loadAuthProfileStoreWithoutExternalProfiles,
+  saveAuthProfileStore,
+} from "./store.js";
 
 describe("promoteAuthProfileInOrder", () => {
   it("omits inline openai-codex oauth secrets from persisted auth profiles", () => {
@@ -46,6 +51,10 @@ describe("promoteAuthProfileInOrder", () => {
         email: "dev@example.test",
         accountId: "acct-local",
         chatgptPlanType: "plus",
+        oauthRef: {
+          source: "openclaw-auth-profile-secrets",
+          id: expect.any(String),
+        },
       });
       expect(credential).not.toHaveProperty("access");
       expect(credential).not.toHaveProperty("refresh");
@@ -53,6 +62,17 @@ describe("promoteAuthProfileInOrder", () => {
       expect(JSON.stringify(persisted)).not.toContain("local-access-token");
       expect(JSON.stringify(persisted)).not.toContain("local-refresh-token");
       expect(JSON.stringify(persisted)).not.toContain("local-id-token");
+
+      clearRuntimeAuthProfileStoreSnapshots();
+      expect(
+        loadAuthProfileStoreWithoutExternalProfiles(agentDir).profiles[profileId],
+      ).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        access: "local-access-token",
+        refresh: "local-refresh-token",
+        idToken: "local-id-token",
+      });
     } finally {
       fs.rmSync(agentDir, { recursive: true, force: true });
     }
