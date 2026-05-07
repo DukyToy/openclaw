@@ -138,18 +138,18 @@ function persistOAuthProfileSecrets(params: {
   profileId: string;
   credential: OAuthCredential;
 }): OAuthCredentialRef | undefined {
+  const expectedRef = resolveOAuthProfileSecretRef({
+    agentDir: params.agentDir,
+    profileId: params.profileId,
+  });
   const existingRef = isOAuthProfileSecretRef(params.credential.oauthRef)
     ? params.credential.oauthRef
-    : resolveOAuthProfileSecretRef({
-        agentDir: params.agentDir,
-        profileId: params.profileId,
-      });
+    : undefined;
+  const targetRef = existingRef?.id === expectedRef.id ? existingRef : expectedRef;
   if (!hasInlineOAuthTokenMaterial(params.credential)) {
-    return isOAuthProfileSecretRef(params.credential.oauthRef)
-      ? params.credential.oauthRef
-      : undefined;
+    return existingRef?.id === expectedRef.id ? existingRef : undefined;
   }
-  const secretPath = resolveOAuthProfileSecretPath(existingRef);
+  const secretPath = resolveOAuthProfileSecretPath(targetRef);
   fs.mkdirSync(path.dirname(secretPath), { recursive: true, mode: 0o700 });
   const payload: OAuthProfileSecretPayload = {
     version: OAUTH_PROFILE_SECRET_VERSION,
@@ -171,7 +171,7 @@ function persistOAuthProfileSecrets(params: {
   } catch {
     // Best effort only; some platforms ignore POSIX modes.
   }
-  return existingRef;
+  return targetRef;
 }
 
 function omitInlineOAuthSecrets(params: {

@@ -33,6 +33,19 @@ function readPersistedAgentTree(agentDir: string): string {
   return chunks.join("\n");
 }
 
+function readPersistedOAuthRefId(agentDir: string, profileId: string): string {
+  const persisted = JSON.parse(fs.readFileSync(resolveAuthStorePath(agentDir), "utf8")) as {
+    profiles: Record<string, { oauthRef?: { id?: string } }>;
+  };
+  const refId = persisted.profiles[profileId]?.oauthRef?.id;
+  expect(refId).toEqual(expect.any(String));
+  return String(refId);
+}
+
+function resolvePersistedOAuthSecretPath(refId: string): string {
+  return path.join(resolveOAuthDir(), "auth-profiles", `${refId}.json`);
+}
+
 describe("promoteAuthProfileInOrder", () => {
   it("omits inline openai-codex oauth secrets from persisted auth profile files", () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-profile-metadata-"));
@@ -204,7 +217,7 @@ describe("promoteAuthProfileInOrder", () => {
       };
       const refId = persisted.profiles[profileId]?.oauthRef?.id;
       expect(refId).toEqual(expect.any(String));
-      const secretPath = path.join(resolveOAuthDir(), "auth-profiles", `${refId}.json`);
+      const secretPath = resolvePersistedOAuthSecretPath(String(refId));
       expect(fs.readFileSync(secretPath, "utf8")).toContain("delete-access-token");
 
       saveAuthProfileStore(
@@ -218,6 +231,89 @@ describe("promoteAuthProfileInOrder", () => {
 
       expect(fs.existsSync(secretPath)).toBe(false);
       expect(fs.readFileSync(resolveAuthStorePath(agentDir), "utf8")).not.toContain(profileId);
+    } finally {
+      if (previousStateDir === undefined) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("regenerates openai-codex oauth refs for copied profile save targets", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-profile-copy-ref-"));
+    const mainAgentDir = path.join(stateDir, "agents", "main", "agent");
+    const copiedAgentDir = path.join(stateDir, "agents", "copied", "agent");
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+    try {
+      fs.mkdirSync(mainAgentDir, { recursive: true });
+      fs.mkdirSync(copiedAgentDir, { recursive: true });
+      const originalProfileId = "openai-codex:default";
+      const copiedProfileId = "openai-codex:copied";
+      saveAuthProfileStore(
+        {
+          version: AUTH_STORE_VERSION,
+          profiles: {
+            [originalProfileId]: {
+              type: "oauth",
+              provider: "openai-codex",
+              access: "copy-access-token",
+              refresh: "copy-refresh-token",
+              expires: Date.now() + 60 * 60 * 1000,
+              copyToAgents: true,
+            },
+          },
+        },
+        mainAgentDir,
+        { filterExternalAuthProfiles: false },
+      );
+
+      const originalRefId = readPersistedOAuthRefId(mainAgentDir, originalProfileId);
+      const originalCredential =
+        loadAuthProfileStoreWithoutExternalProfiles(mainAgentDir).profiles[originalProfileId];
+      expect(originalCredential?.type).toBe("oauth");
+      if (!originalCredential || originalCredential.type !== "oauth") {
+        throw new Error("expected original oauth credential");
+      }
+      saveAuthProfileStore(
+        {
+          version: AUTH_STORE_VERSION,
+          profiles: {
+            [copiedProfileId]: originalCredential,
+          },
+        },
+        copiedAgentDir,
+        { filterExternalAuthProfiles: false },
+      );
+
+      const copiedRefId = readPersistedOAuthRefId(copiedAgentDir, copiedProfileId);
+      expect(copiedRefId).not.toBe(originalRefId);
+      const originalSecretPath = resolvePersistedOAuthSecretPath(originalRefId);
+      const copiedSecretPath = resolvePersistedOAuthSecretPath(copiedRefId);
+      expect(fs.readFileSync(copiedSecretPath, "utf8")).toContain("copy-access-token");
+
+      saveAuthProfileStore(
+        {
+          version: AUTH_STORE_VERSION,
+          profiles: {},
+        },
+        mainAgentDir,
+        { filterExternalAuthProfiles: false },
+      );
+
+      expect(fs.existsSync(originalSecretPath)).toBe(false);
+      expect(fs.existsSync(copiedSecretPath)).toBe(true);
+      clearRuntimeAuthProfileStoreSnapshots();
+      expect(
+        loadAuthProfileStoreWithoutExternalProfiles(copiedAgentDir).profiles[copiedProfileId],
+      ).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        access: "copy-access-token",
+        refresh: "copy-refresh-token",
+      });
     } finally {
       if (previousStateDir === undefined) {
         delete process.env.OPENCLAW_STATE_DIR;
