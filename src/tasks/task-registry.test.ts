@@ -791,7 +791,9 @@ describe("task-registry", () => {
             channel: "notifychat",
             to: "notifychat:123",
             threadId: "321",
-            content: expect.stringContaining("Background task done: ACP background task"),
+            content: expect.stringContaining(
+              "Background task ready for review: ACP background task",
+            ),
             mirror: expect.objectContaining({
               sessionKey: "agent:main:main",
             }),
@@ -920,7 +922,7 @@ describe("task-registry", () => {
         }),
       );
       expect(peekSystemEvents("agent:main:main")).toEqual([
-        expect.stringContaining("Background task done: ACP background task"),
+        expect.stringContaining("Background task ready for review: ACP background task"),
       ]);
       expect(hoisted.sendMessageMock).not.toHaveBeenCalled();
     });
@@ -1004,7 +1006,8 @@ describe("task-registry", () => {
       await waitForAssertion(() =>
         expect(hoisted.sendMessageMock).toHaveBeenCalledWith(
           expect.objectContaining({
-            content: "Background task done: ACP background task (run run-deta).",
+            content:
+              "Background task ready for review: ACP background task (run run-deta). Next: parent will review/verify before calling it done.",
           }),
         ),
       );
@@ -1084,7 +1087,7 @@ describe("task-registry", () => {
         expect(hoisted.sendMessageMock).toHaveBeenCalledWith(
           expect.objectContaining({
             content:
-              "Background task done: ACP background task (run run-succ). Created /tmp/file.txt and verified contents.",
+              "Background task ready for review: ACP background task (run run-succ). Created /tmp/file.txt and verified contents. Next: parent will review/verify before calling it done.",
           }),
         ),
       );
@@ -2535,7 +2538,8 @@ describe("task-registry", () => {
         expect.objectContaining({
           channel: "guildchat",
           to: "guildchat:123",
-          content: "Background task done: ACP background task (run run-quie).",
+          content:
+            "Background task ready for review: ACP background task (run run-quie). Next: parent will review/verify before calling it done.",
         }),
       );
       expect(peekSystemEvents("agent:main:main")).toEqual([]);
