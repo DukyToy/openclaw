@@ -1,6 +1,9 @@
-import { resolveOAuthPath } from "../../config/paths.js";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { resolveOAuthDir, resolveOAuthPath } from "../../config/paths.js";
 import { coerceSecretRef } from "../../config/types.secrets.js";
-import { loadJsonFile } from "../../infra/json-file.js";
+import { loadJsonFile, saveJsonFile } from "../../infra/json-file.js";
 import { normalizeProviderId } from "../provider-id.js";
 import { AUTH_STORE_VERSION, log } from "./constants.js";
 import {
@@ -34,7 +37,18 @@ type RejectedCredentialEntry = { key: string; reason: CredentialRejectReason };
 
 const AUTH_PROFILE_TYPES = new Set<AuthProfileCredential["type"]>(["api_key", "oauth", "token"]);
 const REDACTED_OAUTH_TOKEN_PROVIDER_IDS = new Set(["openai-codex"]);
-const OPENAI_CODEX_EXTERNAL_CLI_REF_SOURCE = "external-cli" as const;
+const OAUTH_PROFILE_SECRET_REF_SOURCE = "openclaw-credentials" as const;
+const OAUTH_PROFILE_SECRET_DIRNAME = "auth-profiles";
+const OAUTH_PROFILE_SECRET_VERSION = 1;
+
+type OAuthProfileSecretPayload = {
+  version: typeof OAUTH_PROFILE_SECRET_VERSION;
+  profileId: string;
+  provider: string;
+  access: string;
+  refresh: string;
+  idToken?: string;
+};
 
 function normalizeSecretBackedField(params: {
   entry: Record<string, unknown>;
@@ -74,38 +88,100 @@ function shouldPersistOAuthWithoutInlineSecrets(
   );
 }
 
-function isExternalCliOAuthRef(value: unknown): value is OAuthCredentialRef {
+function resolveOAuthProfileSecretId(params: { agentDir?: string; profileId: string }): string {
+  return createHash("sha256")
+    .update(`${resolveAuthStorePath(params.agentDir)}\0${params.profileId}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function resolveOAuthProfileSecretPath(ref: OAuthCredentialRef): string {
+  return path.join(resolveOAuthDir(), OAUTH_PROFILE_SECRET_DIRNAME, `${ref.id}.json`);
+}
+
+function isOAuthProfileSecretRef(value: unknown): value is OAuthCredentialRef {
   if (!value || typeof value !== "object") {
     return false;
   }
   const record = value as Partial<OAuthCredentialRef>;
   return (
-    record.source === OPENAI_CODEX_EXTERNAL_CLI_REF_SOURCE &&
+    record.source === OAUTH_PROFILE_SECRET_REF_SOURCE &&
     record.provider === "openai-codex" &&
     typeof record.id === "string" &&
-    record.id.trim().length > 0
+    /^[a-f0-9]{32}$/.test(record.id)
   );
 }
 
-function resolveOpenAICodexExternalCliRef(profileId: string): OAuthCredentialRef {
+function resolveOAuthProfileSecretRef(params: {
+  agentDir?: string;
+  profileId: string;
+}): OAuthCredentialRef {
   return {
-    source: OPENAI_CODEX_EXTERNAL_CLI_REF_SOURCE,
+    source: OAUTH_PROFILE_SECRET_REF_SOURCE,
     provider: "openai-codex",
-    id: profileId,
+    id: resolveOAuthProfileSecretId(params),
   };
 }
 
+function hasInlineOAuthSecrets(credential: OAuthCredential): boolean {
+  return (
+    typeof credential.access === "string" &&
+    credential.access.trim().length > 0 &&
+    typeof credential.refresh === "string" &&
+    credential.refresh.trim().length > 0
+  );
+}
+
+function persistOAuthProfileSecrets(params: {
+  agentDir?: string;
+  profileId: string;
+  credential: OAuthCredential;
+}): OAuthCredentialRef | undefined {
+  const existingRef = isOAuthProfileSecretRef(params.credential.oauthRef)
+    ? params.credential.oauthRef
+    : resolveOAuthProfileSecretRef({
+        agentDir: params.agentDir,
+        profileId: params.profileId,
+      });
+  if (!hasInlineOAuthSecrets(params.credential)) {
+    return isOAuthProfileSecretRef(params.credential.oauthRef)
+      ? params.credential.oauthRef
+      : undefined;
+  }
+  const secretPath = resolveOAuthProfileSecretPath(existingRef);
+  fs.mkdirSync(path.dirname(secretPath), { recursive: true, mode: 0o700 });
+  const payload: OAuthProfileSecretPayload = {
+    version: OAUTH_PROFILE_SECRET_VERSION,
+    profileId: params.profileId,
+    provider: params.credential.provider,
+    access: params.credential.access,
+    refresh: params.credential.refresh,
+    ...(typeof params.credential.idToken === "string" && params.credential.idToken
+      ? { idToken: params.credential.idToken }
+      : {}),
+  };
+  saveJsonFile(secretPath, payload);
+  try {
+    fs.chmodSync(secretPath, 0o600);
+  } catch {
+    // Best effort only; some platforms ignore POSIX modes.
+  }
+  return existingRef;
+}
+
 function omitInlineOAuthSecrets(params: {
+  agentDir?: string;
   profileId: string;
   credential: OAuthCredential;
 }): AuthProfileCredential {
-  const sanitized = { ...credential } as Record<string, unknown>;
+  const oauthRef = persistOAuthProfileSecrets(params);
+  const sanitized = { ...params.credential } as Record<string, unknown>;
   delete sanitized.access;
   delete sanitized.refresh;
   delete sanitized.idToken;
-  sanitized.oauthRef = isExternalCliOAuthRef(params.credential.oauthRef)
-    ? params.credential.oauthRef
-    : resolveOpenAICodexExternalCliRef(params.profileId);
+  if (oauthRef) {
+    sanitized.oauthRef = oauthRef;
+  }
   return sanitized as AuthProfileCredential;
 }
 
@@ -547,6 +623,7 @@ export function buildPersistedAuthProfileSecretsStore(
     profileId: string;
     credential: AuthProfileCredential;
   }) => boolean,
+  options?: { agentDir?: string },
 ): AuthProfileSecretsStore {
   const profiles = Object.fromEntries(
     Object.entries(store.profiles).flatMap(([profileId, credential]) => {
@@ -568,6 +645,7 @@ export function buildPersistedAuthProfileSecretsStore(
           [
             profileId,
             omitInlineOAuthSecrets({
+              agentDir: options?.agentDir,
               profileId,
               credential,
             }),
@@ -647,6 +725,68 @@ export function mergeOAuthFileIntoStore(store: AuthProfileStore): boolean {
   return mutated;
 }
 
+function coerceOAuthProfileSecretPayload(raw: unknown): OAuthProfileSecretPayload | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const record = raw as Partial<OAuthProfileSecretPayload>;
+  if (
+    record.version !== OAUTH_PROFILE_SECRET_VERSION ||
+    typeof record.profileId !== "string" ||
+    typeof record.provider !== "string" ||
+    typeof record.access !== "string" ||
+    record.access.trim().length === 0 ||
+    typeof record.refresh !== "string" ||
+    record.refresh.trim().length === 0
+  ) {
+    return null;
+  }
+  return {
+    version: OAUTH_PROFILE_SECRET_VERSION,
+    profileId: record.profileId,
+    provider: record.provider,
+    access: record.access,
+    refresh: record.refresh,
+    ...(typeof record.idToken === "string" && record.idToken ? { idToken: record.idToken } : {}),
+  };
+}
+
+function resolvePersistedOAuthSecrets(
+  credential: OAuthCredential,
+  profileId: string,
+): OAuthCredential {
+  if (!isOAuthProfileSecretRef(credential.oauthRef)) {
+    return credential;
+  }
+  const secret = coerceOAuthProfileSecretPayload(
+    loadJsonFile(resolveOAuthProfileSecretPath(credential.oauthRef)),
+  );
+  if (!secret || secret.profileId !== profileId || secret.provider !== credential.provider) {
+    return credential;
+  }
+  return {
+    ...credential,
+    access: secret.access,
+    refresh: secret.refresh,
+    ...(secret.idToken ? { idToken: secret.idToken } : {}),
+  };
+}
+
+function resolvePersistedOAuthProfileSecrets(store: AuthProfileStore): AuthProfileStore {
+  const profiles = Object.fromEntries(
+    Object.entries(store.profiles).map(([profileId, credential]) => [
+      profileId,
+      credential.type === "oauth"
+        ? resolvePersistedOAuthSecrets(credential, profileId)
+        : credential,
+    ]),
+  ) as AuthProfileStore["profiles"];
+  return {
+    ...store,
+    profiles,
+  };
+}
+
 export function loadPersistedAuthProfileStore(agentDir?: string): AuthProfileStore | null {
   const authPath = resolveAuthStorePath(agentDir);
   const raw = loadJsonFile(authPath);
@@ -658,7 +798,7 @@ export function loadPersistedAuthProfileStore(agentDir?: string): AuthProfileSto
     ...store,
     ...mergeAuthProfileState(coerceAuthProfileState(raw), loadPersistedAuthProfileState(agentDir)),
   };
-  return merged;
+  return resolvePersistedOAuthProfileSecrets(merged);
 }
 
 export function loadLegacyAuthProfileStore(agentDir?: string): LegacyAuthStore | null {

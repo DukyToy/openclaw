@@ -5,7 +5,12 @@ import { describe, expect, it } from "vitest";
 import { AUTH_STORE_VERSION } from "./constants.js";
 import { resolveAuthStorePath } from "./paths.js";
 import { promoteAuthProfileInOrder } from "./profiles.js";
-import { loadAuthProfileStoreForRuntime, saveAuthProfileStore } from "./store.js";
+import {
+  clearRuntimeAuthProfileStoreSnapshots,
+  loadAuthProfileStoreForRuntime,
+  loadAuthProfileStoreWithoutExternalProfiles,
+  saveAuthProfileStore,
+} from "./store.js";
 
 function readPersistedAgentTree(agentDir: string): string {
   const chunks: string[] = [];
@@ -27,8 +32,12 @@ function readPersistedAgentTree(agentDir: string): string {
 
 describe("promoteAuthProfileInOrder", () => {
   it("omits inline openai-codex oauth secrets from persisted auth profile files", () => {
-    const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-profile-metadata-"));
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-profile-metadata-"));
+    const agentDir = path.join(stateDir, "agents", "main", "agent");
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = stateDir;
     try {
+      fs.mkdirSync(agentDir, { recursive: true });
       const profileId = "openai-codex:default";
       const expires = Date.now() + 60 * 60 * 1000;
       saveAuthProfileStore(
@@ -65,9 +74,9 @@ describe("promoteAuthProfileInOrder", () => {
         accountId: "acct-local",
         chatgptPlanType: "plus",
         oauthRef: {
-          source: "external-cli",
+          source: "openclaw-credentials",
           provider: "openai-codex",
-          id: profileId,
+          id: expect.any(String),
         },
       });
       expect(credential).not.toHaveProperty("access");
@@ -80,14 +89,34 @@ describe("promoteAuthProfileInOrder", () => {
       expect(persistedAgentTree).not.toContain("local-access-token");
       expect(persistedAgentTree).not.toContain("local-refresh-token");
       expect(persistedAgentTree).not.toContain("local-id-token");
+
+      clearRuntimeAuthProfileStoreSnapshots();
+      expect(
+        loadAuthProfileStoreWithoutExternalProfiles(agentDir).profiles[profileId],
+      ).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        access: "local-access-token",
+        refresh: "local-refresh-token",
+        idToken: "local-id-token",
+      });
     } finally {
-      fs.rmSync(agentDir, { recursive: true, force: true });
+      if (previousStateDir === undefined) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+      fs.rmSync(stateDir, { recursive: true, force: true });
     }
   });
 
   it("moves a relogin profile to the front of an existing per-agent provider order", async () => {
-    const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-order-promote-"));
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-order-promote-"));
+    const agentDir = path.join(stateDir, "agents", "main", "agent");
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = stateDir;
     try {
+      fs.mkdirSync(agentDir, { recursive: true });
       const newProfileId = "openai-codex:bunsthedev@gmail.com";
       const staleProfileId = "openai-codex:val@viewdue.ai";
       saveAuthProfileStore(
@@ -128,7 +157,12 @@ describe("promoteAuthProfileInOrder", () => {
         staleProfileId,
       ]);
     } finally {
-      fs.rmSync(agentDir, { recursive: true, force: true });
+      if (previousStateDir === undefined) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+      fs.rmSync(stateDir, { recursive: true, force: true });
     }
   });
 });
