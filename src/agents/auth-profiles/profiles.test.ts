@@ -110,6 +110,97 @@ describe("promoteAuthProfileInOrder", () => {
     }
   });
 
+  it("rewrites existing inline openai-codex oauth secrets during runtime load", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-profile-rewrite-"));
+    const agentDir = path.join(stateDir, "agents", "main", "agent");
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+    try {
+      fs.mkdirSync(agentDir, { recursive: true });
+      const profileId = "openai-codex:default";
+      const expires = Date.now() + 60 * 60 * 1000;
+      fs.writeFileSync(
+        resolveAuthStorePath(agentDir),
+        `${JSON.stringify(
+          {
+            version: AUTH_STORE_VERSION,
+            profiles: {
+              [profileId]: {
+                type: "oauth",
+                provider: "openai-codex",
+                access: "existing-access-token",
+                refresh: "existing-refresh-token",
+                idToken: "existing-id-token",
+                expires,
+                accountId: "acct-existing",
+              },
+            },
+            order: {
+              "openai-codex": [profileId],
+            },
+          },
+          null,
+          2,
+        )}\n`,
+      );
+
+      expect(
+        loadAuthProfileStoreForRuntime(agentDir, { externalCli: { mode: "none" } }).profiles[
+          profileId
+        ],
+      ).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        access: "existing-access-token",
+        refresh: "existing-refresh-token",
+        idToken: "existing-id-token",
+      });
+
+      const persisted = JSON.parse(fs.readFileSync(resolveAuthStorePath(agentDir), "utf8")) as {
+        profiles: Record<string, Record<string, unknown>>;
+        order?: Record<string, string[]>;
+      };
+      const credential = persisted.profiles[profileId];
+      expect(credential).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        expires,
+        accountId: "acct-existing",
+        oauthRef: {
+          source: "openclaw-credentials",
+          provider: "openai-codex",
+          id: expect.any(String),
+        },
+      });
+      expect(persisted.order?.["openai-codex"]).toEqual([profileId]);
+      expect(credential).not.toHaveProperty("access");
+      expect(credential).not.toHaveProperty("refresh");
+      expect(credential).not.toHaveProperty("idToken");
+      const persistedAgentTree = readPersistedAgentTree(agentDir);
+      expect(persistedAgentTree).not.toContain("existing-access-token");
+      expect(persistedAgentTree).not.toContain("existing-refresh-token");
+      expect(persistedAgentTree).not.toContain("existing-id-token");
+
+      clearRuntimeAuthProfileStoreSnapshots();
+      expect(
+        loadAuthProfileStoreWithoutExternalProfiles(agentDir).profiles[profileId],
+      ).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        access: "existing-access-token",
+        refresh: "existing-refresh-token",
+        idToken: "existing-id-token",
+      });
+    } finally {
+      if (previousStateDir === undefined) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
   it("moves a relogin profile to the front of an existing per-agent provider order", async () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-order-promote-"));
     const agentDir = path.join(stateDir, "agents", "main", "agent");

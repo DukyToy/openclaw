@@ -50,6 +50,10 @@ type OAuthProfileSecretPayload = {
   idToken?: string;
 };
 
+type LoadPersistedAuthProfileStoreOptions = {
+  rewriteInlineOAuthSecrets?: boolean;
+};
+
 function normalizeSecretBackedField(params: {
   entry: Record<string, unknown>;
   valueField: "key" | "token";
@@ -183,6 +187,10 @@ function omitInlineOAuthSecrets(params: {
     sanitized.oauthRef = oauthRef;
   }
   return sanitized as AuthProfileCredential;
+}
+
+function hasInlinePersistableOAuthSecrets(credential: AuthProfileCredential): boolean {
+  return shouldPersistOAuthWithoutInlineSecrets(credential) && hasInlineOAuthSecrets(credential);
 }
 
 function parseCredentialEntry(
@@ -787,7 +795,39 @@ function resolvePersistedOAuthProfileSecrets(store: AuthProfileStore): AuthProfi
   };
 }
 
-export function loadPersistedAuthProfileStore(agentDir?: string): AuthProfileStore | null {
+function buildPersistedAuthProfileFilePayload(params: {
+  store: AuthProfileStore;
+  raw: unknown;
+  agentDir?: string;
+}): AuthProfileSecretsStore & Partial<AuthProfileStore> {
+  const payload = buildPersistedAuthProfileSecretsStore(params.store, undefined, {
+    agentDir: params.agentDir,
+  }) as AuthProfileSecretsStore & Partial<AuthProfileStore>;
+  const state = coerceAuthProfileState(params.raw);
+  return {
+    ...payload,
+    ...(state.order ? { order: state.order } : {}),
+    ...(state.lastGood ? { lastGood: state.lastGood } : {}),
+    ...(state.usageStats ? { usageStats: state.usageStats } : {}),
+  };
+}
+
+function rewritePersistedInlineOAuthSecrets(params: {
+  authPath: string;
+  raw: unknown;
+  store: AuthProfileStore;
+  agentDir?: string;
+}): void {
+  if (!Object.values(params.store.profiles).some(hasInlinePersistableOAuthSecrets)) {
+    return;
+  }
+  saveJsonFile(params.authPath, buildPersistedAuthProfileFilePayload(params));
+}
+
+export function loadPersistedAuthProfileStore(
+  agentDir?: string,
+  options?: LoadPersistedAuthProfileStoreOptions,
+): AuthProfileStore | null {
   const authPath = resolveAuthStorePath(agentDir);
   const raw = loadJsonFile(authPath);
   const store = coercePersistedAuthProfileStore(raw);
@@ -798,6 +838,13 @@ export function loadPersistedAuthProfileStore(agentDir?: string): AuthProfileSto
     ...store,
     ...mergeAuthProfileState(coerceAuthProfileState(raw), loadPersistedAuthProfileState(agentDir)),
   };
+  if (options?.rewriteInlineOAuthSecrets !== false) {
+    try {
+      rewritePersistedInlineOAuthSecrets({ authPath, raw, store: merged, agentDir });
+    } catch (err) {
+      log.warn("failed to rewrite inline oauth auth profile secrets", { err, authPath });
+    }
+  }
   return resolvePersistedOAuthProfileSecrets(merged);
 }
 
