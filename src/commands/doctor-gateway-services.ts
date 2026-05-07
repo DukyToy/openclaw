@@ -12,7 +12,7 @@ import {
   type ExtraGatewayService,
 } from "../daemon/inspect.js";
 import { OPENCLAW_WRAPPER_ENV_KEY } from "../daemon/program-args.js";
-import { renderSystemNodeWarning, resolveSystemNodeInfo } from "../daemon/runtime-paths.js";
+import { resolvePreferredNodePath, resolveSystemNodeInfo } from "../daemon/runtime-paths.js";
 import {
   auditGatewayServiceConfig,
   needsNodeRuntimeMigration,
@@ -423,14 +423,16 @@ export async function maybeRepairGatewayServiceConfig(
     : null;
   const systemNodePath = systemNodeInfo?.supported ? systemNodeInfo.path : null;
   if (needsNodeRuntime && !systemNodePath) {
-    const warning = renderSystemNodeWarning(systemNodeInfo);
-    if (warning) {
-      note(warning, "Gateway runtime");
+    const preferredNodePath = await resolvePreferredNodePath({
+      env: process.env,
+      runtime: "node",
+    });
+    if (!preferredNodePath) {
+      note(
+        "System Node 22 LTS (22.16+) or Node 24 not found. Install via Homebrew/apt/choco and rerun doctor to migrate off Bun/version managers.",
+        "Gateway runtime",
+      );
     }
-    note(
-      "System Node 22 LTS (22.16+) or Node 24 not found. Install via Homebrew/apt/choco and rerun doctor to migrate off Bun/version managers.",
-      "Gateway runtime",
-    );
   }
 
   const expectedRuntimePlan =
