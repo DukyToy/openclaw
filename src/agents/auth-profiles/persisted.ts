@@ -810,6 +810,46 @@ function resolvePersistedOAuthProfileSecrets(store: AuthProfileStore): AuthProfi
   };
 }
 
+function collectPersistedOAuthProfileSecretIds(
+  store: AuthProfileStore | AuthProfileSecretsStore,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const credential of Object.values(store.profiles)) {
+    if (credential.type === "oauth" && isOAuthProfileSecretRef(credential.oauthRef)) {
+      ids.add(credential.oauthRef.id);
+    }
+  }
+  return ids;
+}
+
+export function removeDetachedOAuthProfileSecrets(params: {
+  previousRaw: unknown;
+  nextStore: AuthProfileSecretsStore;
+}): void {
+  const previousStore = coercePersistedAuthProfileStore(params.previousRaw);
+  if (!previousStore) {
+    return;
+  }
+  const previousIds = collectPersistedOAuthProfileSecretIds(previousStore);
+  if (previousIds.size === 0) {
+    return;
+  }
+  const nextIds = collectPersistedOAuthProfileSecretIds(params.nextStore);
+  for (const id of previousIds) {
+    if (nextIds.has(id)) {
+      continue;
+    }
+    fs.rmSync(
+      resolveOAuthProfileSecretPath({
+        source: OAUTH_PROFILE_SECRET_REF_SOURCE,
+        provider: "openai-codex",
+        id,
+      }),
+      { force: true },
+    );
+  }
+}
+
 function buildPersistedAuthProfileFilePayload(params: {
   store: AuthProfileStore;
   raw: unknown;

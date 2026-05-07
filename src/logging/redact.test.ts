@@ -325,12 +325,11 @@ describe("redactSensitiveText", () => {
     expect(output).toBe("r8_ABC…stuv");
   });
 
-  it("masks OAuth, JWT, and app-specific token shapes", () => {
+  it("masks OAuth and JWT token shapes", () => {
     const input = [
       "ya29.fake-access-token-with-enough-length",
       "1//0fake-refresh-token-with-enough-length",
       "eyJheaderabcd.eyJpayloadabcd.signatureabcd123456",
-      "abcd-efgh-ijkl-mnop",
     ].join(" ");
     const output = redactSensitiveText(input, {
       mode: "tools",
@@ -339,7 +338,23 @@ describe("redactSensitiveText", () => {
     expect(output).not.toContain("ya29.fake-access-token");
     expect(output).not.toContain("1//0fake-refresh-token");
     expect(output).not.toContain("eyJheaderabcd.eyJpayloadabcd.signatureabcd123456");
+  });
+
+  it("masks app-specific password shapes only in secret contexts", () => {
+    const input = [
+      "password=abcd-efgh-ijkl-mnop",
+      "--password qrst-uvwx-yzab-cdef",
+      '{"password":"lmno-pqrs-tuvw-xyza"}',
+      "main-test-case-name",
+    ].join(" ");
+    const output = redactSensitiveText(input, {
+      mode: "tools",
+      patterns: defaults,
+    });
     expect(output).not.toContain("abcd-efgh-ijkl-mnop");
+    expect(output).not.toContain("qrst-uvwx-yzab-cdef");
+    expect(output).not.toContain("lmno-pqrs-tuvw-xyza");
+    expect(output).toContain("main-test-case-name");
   });
 
   it("skips redaction when mode is off", () => {
@@ -400,11 +415,12 @@ describe("redactSecrets", () => {
           apiKey: "AIzaSyD-very-real-looking-google-api-key-123",
           access: "ya29.fake-access-token-with-enough-length",
           refresh: "1//0fake-refresh-token-with-enough-length",
+          password: "abcd-efgh-ijkl-mnop",
         },
       },
       transcript: [
         {
-          text: "jwt eyJheaderabcd.eyJpayloadabcd.signatureabcd123456 and abcd-efgh-ijkl-mnop",
+          text: "jwt eyJheaderabcd.eyJpayloadabcd.signatureabcd123456 and main-test-case-name",
         },
       ],
     };
@@ -416,6 +432,7 @@ describe("redactSecrets", () => {
     expect(serialized).not.toContain("1//0fake-refresh-token");
     expect(serialized).not.toContain("eyJheaderabcd.eyJpayloadabcd.signatureabcd123456");
     expect(serialized).not.toContain("abcd-efgh-ijkl-mnop");
+    expect(serialized).toContain("main-test-case-name");
   });
 });
 

@@ -48,7 +48,6 @@ const DEFAULT_REDACT_PATTERNS: string[] = [
   String.raw`\b(ya29\.[0-9A-Za-z_\-./+=]{10,})\b`,
   String.raw`\b(1//0[0-9A-Za-z_\-./+=]{10,})\b`,
   String.raw`\b(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`,
-  String.raw`\b([a-z]{4}-[a-z]{4}-[a-z]{4}-[a-z]{4})\b`,
   String.raw`\b(pplx-[A-Za-z0-9_-]{10,})\b`,
   String.raw`\b(npm_[A-Za-z0-9]{10,})\b`,
   // Additional access-key and token-style prefixes.
