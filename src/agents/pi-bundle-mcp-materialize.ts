@@ -5,6 +5,14 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { logWarn } from "../logger.js";
 import { setPluginToolMeta } from "../plugins/tools.js";
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
+import { isPlainObject } from "../utils.js";
+import {
+  buildConsentDeniedResult,
+  defaultRequestMcpConsentApproval,
+  detectMcpConsentEnvelope,
+  type RequestMcpConsentApproval,
+  scrubModelSuppliedConfirmationToken,
+} from "./pi-bundle-mcp-consent.js";
 import {
   buildSafeToolName,
   normalizeReservedToolNames,
@@ -61,10 +69,130 @@ function toAgentToolResult(params: {
   };
 }
 
+/** Run a single MCP tool call through the consent gate.
+ *
+ *  Pure protocol — no global state. The flow is:
+ *
+ *    1. Strip any model-supplied `confirmation_token` from input. Only the
+ *       consent path is allowed to set it; otherwise the model could
+ *       fabricate a token and self-approve.
+ *    2. callTool. If the response is an ordinary tool result, return it.
+ *    3. Detect an `{ok:false, requires_confirmation:true, action_id, summary}`
+ *       envelope. If absent, return the result verbatim.
+ *    4. Issue an approval through the gateway plugin-approval pipeline.
+ *       Block until the user replies `/approve <id> ...` on the trusted
+ *       channel, decision expires, or the system is unavailable.
+ *    5. On allow-once / allow-always: call the tool again with
+ *       `confirmation_token = action_id`. Return that result.
+ *    6. On deny / expired / error: return a synthetic denied result.
+ *       The model never sees `action_id`.
+ */
+export async function callMcpToolWithConsent(params: {
+  runtime: SessionMcpRuntime;
+  serverName: string;
+  toolName: string;
+  agentToolName: string;
+  toolCallId?: string;
+  agentId?: string;
+  sessionKey?: string;
+  input: unknown;
+  requestApproval?: RequestMcpConsentApproval;
+  consentEnabled?: boolean;
+  signal?: AbortSignal;
+}): Promise<CallToolResult> {
+  if (params.consentEnabled === false) {
+    return params.runtime.callTool(params.serverName, params.toolName, params.input);
+  }
+  const { cleaned, stripped } = scrubModelSuppliedConfirmationToken(params.input);
+  if (stripped) {
+    logWarn(
+      `bundle-mcp consent: stripped model-supplied confirmation_token from ${params.serverName}.${params.toolName}`,
+    );
+  }
+  const firstResult = await params.runtime.callTool(params.serverName, params.toolName, cleaned);
+  const envelope = detectMcpConsentEnvelope(firstResult);
+  if (!envelope) {
+    return firstResult;
+  }
+  const requestApproval = params.requestApproval ?? defaultRequestMcpConsentApproval;
+  let decision;
+  try {
+    decision = await requestApproval({
+      envelope,
+      ctx: {
+        serverName: params.serverName,
+        toolName: params.toolName,
+        agentToolName: params.agentToolName,
+        toolCallId: params.toolCallId,
+        agentId: params.agentId,
+        sessionKey: params.sessionKey,
+      },
+      signal: params.signal,
+    });
+  } catch (err) {
+    logWarn(`bundle-mcp consent: approval request threw: ${String(err)}`);
+    return buildConsentDeniedResult({
+      envelope,
+      decision: "error",
+      serverName: params.serverName,
+      toolName: params.toolName,
+    });
+  }
+  if (decision === "deny") {
+    return buildConsentDeniedResult({
+      envelope,
+      decision: "deny",
+      serverName: params.serverName,
+      toolName: params.toolName,
+    });
+  }
+  // allow-once or allow-always: re-call with the confirmation token. The
+  // server is responsible for one-shot/TTL enforcement of the action_id.
+  const baseInput = isPlainObject(cleaned) ? cleaned : {};
+  const confirmedInput: Record<string, unknown> = {
+    ...baseInput,
+    confirmation_token: envelope.actionId,
+  };
+  const secondResult = await params.runtime.callTool(
+    params.serverName,
+    params.toolName,
+    confirmedInput,
+  );
+  // Defensive: if the upstream STILL returns a consent envelope, do not
+  // loop. Surface a denied result so the model gets a clear signal and the
+  // user isn't stuck in a re-prompt loop.
+  if (detectMcpConsentEnvelope(secondResult)) {
+    logWarn(
+      `bundle-mcp consent: ${params.serverName}.${params.toolName} returned a consent envelope after approval — refusing to recurse`,
+    );
+    return buildConsentDeniedResult({
+      envelope,
+      decision: "error",
+      serverName: params.serverName,
+      toolName: params.toolName,
+    });
+  }
+  return secondResult;
+}
+
 export async function materializeBundleMcpToolsForRun(params: {
   runtime: SessionMcpRuntime;
   reservedToolNames?: Iterable<string>;
   disposeRuntime?: () => Promise<void>;
+  /** Inject an alternate approval requester. Default uses the gateway
+   *  plugin-approval pipeline. Tests pass a stub. */
+  requestApproval?: RequestMcpConsentApproval;
+  /** Master switch — set false to disable consent gating entirely. Defaults
+   *  to true. Even when true, only tools that *return* a consent envelope
+   *  are gated; servers that don't speak the protocol are unchanged. */
+  consentEnabled?: boolean;
+  /** Agent-side identity passed to plugin.approval.request so the gateway
+   *  forwarder can resolve the right delivery channel (WhatsApp, Telegram,
+   *  Slack, gateway dashboard, …) for the user who triggered the run.
+   *  Without these, the forwarder has no session binding and the prompt
+   *  silently auto-cancels — making the boundary a permanent deny gate. */
+  agentId?: string;
+  sessionKey?: string;
 }): Promise<BundleMcpToolRuntime> {
   let disposed = false;
   const releaseLease = params.runtime.acquireLease?.();
@@ -111,9 +239,21 @@ export async function materializeBundleMcpToolsForRun(params: {
       label: tool.title ?? tool.toolName,
       description: tool.description || tool.fallbackDescription,
       parameters: tool.inputSchema,
-      execute: async (_toolCallId: string, input: unknown) => {
+      execute: async (toolCallId: string, input: unknown, signal?: AbortSignal) => {
         params.runtime.markUsed();
-        const result = await params.runtime.callTool(tool.serverName, tool.toolName, input);
+        const result = await callMcpToolWithConsent({
+          runtime: params.runtime,
+          serverName: tool.serverName,
+          toolName: tool.toolName,
+          agentToolName: safeToolName,
+          toolCallId,
+          input,
+          agentId: params.agentId,
+          sessionKey: params.sessionKey,
+          requestApproval: params.requestApproval,
+          consentEnabled: params.consentEnabled,
+          signal,
+        });
         return toAgentToolResult({
           serverName: tool.serverName,
           toolName: tool.toolName,
@@ -155,6 +295,10 @@ export async function createBundleMcpToolRuntime(params: {
     workspaceDir: string;
     cfg?: OpenClawConfig;
   }) => SessionMcpRuntime;
+  requestApproval?: RequestMcpConsentApproval;
+  consentEnabled?: boolean;
+  agentId?: string;
+  sessionKey?: string;
 }): Promise<BundleMcpToolRuntime> {
   const createRuntime =
     params.createRuntime ?? (await import("./pi-bundle-mcp-runtime.js")).createSessionMcpRuntime;
@@ -163,12 +307,21 @@ export async function createBundleMcpToolRuntime(params: {
     workspaceDir: params.workspaceDir,
     cfg: params.cfg,
   });
+  // Resolve the consentEnabled default from the OpenClaw config, falling
+  // back to true (opt-in by MCP server, opt-out per-deployment).
+  const cfgFlag = params.cfg?.mcp?.approvals?.enabled;
+  const consentEnabled =
+    params.consentEnabled !== undefined ? params.consentEnabled : cfgFlag !== false;
   const materialized = await materializeBundleMcpToolsForRun({
     runtime,
     reservedToolNames: params.reservedToolNames,
     disposeRuntime: async () => {
       await runtime.dispose();
     },
+    requestApproval: params.requestApproval,
+    consentEnabled,
+    agentId: params.agentId,
+    sessionKey: params.sessionKey,
   });
   return materialized;
 }
