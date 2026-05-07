@@ -121,6 +121,7 @@ Docs: https://docs.openclaw.ai
 - Plugins/hooks: add a `before_agent_run` pass/block gate that can stop a user prompt before model submission while preserving a redacted transcript entry for the user, and clarify that raw conversation hooks require `hooks.allowConversationAccess=true`. (#75035) Thanks @jesse-merhi.
 - Config/Nix: keep startup-derived plugin enablement, gateway auth tokens, control UI origins, and owner-display secrets runtime-only instead of rewriting `openclaw.json`; in Nix mode, config writers, mutating `openclaw update`, plugin lifecycle mutators, and doctor repair/token-generation now refuse with agent-first nix-openclaw guidance. (#78047) Thanks @joshp123.
 - Agents/context engine: invalidate cached assembled context views when source history shrinks or assembly fails, preventing stale pre-reset history from being reused. Fixes #77968. (#78163) Thanks @brokemac79 and @ChrisBot2026.
+- Agents/openai-responses: emit `tools` before `input` in the request body for `openai-responses`, `azure-openai-responses`, and `openai-codex-responses` calls so the (large, per-session-stable) tools schema lives inside the cacheable byte prefix instead of trailing the per-turn-mutating `input` array. On a real Codex Responses session this raised the byte-stable prefix between consecutive turns from 15% (~12k tokens) to 99% (~73k tokens) and dropped per-turn end-to-end latency by ~3.5s on 5/5 paired trials.
 
 ### Fixes
 
