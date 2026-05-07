@@ -444,10 +444,20 @@ function buildDiagnosticLogRecord(logObj: TsLogRecord) {
   };
 }
 
+function isLogRedactionDisabled(): boolean {
+  return readLoggingConfig()?.redactSensitive === "off";
+}
+
+function redactLogRecordForTransport<T extends LogObj>(record: T): T {
+  return isLogRedactionDisabled() ? record : redactSecrets(record);
+}
+
 function attachDiagnosticEventTransport(logger: TsLogger<LogObj>): void {
   logger.attachTransport((logObj: LogObj) => {
     try {
-      emitDiagnosticEvent(buildDiagnosticLogRecord(logObj as TsLogRecord));
+      emitDiagnosticEvent(
+        buildDiagnosticLogRecord(redactLogRecordForTransport(logObj) as TsLogRecord),
+      );
     } catch {
       // never block on logging failures
     }
@@ -554,11 +564,7 @@ function buildLogger(settings: ResolvedSettings): TsLogger<LogObj> {
       const traceFields = buildTraceFileLogFields(logObj as TsLogRecord);
       const structuredFields = buildStructuredFileLogFields(logObj as TsLogRecord);
       const record = { ...logObj, time, ...structuredFields, ...traceFields };
-      const line = redactSensitiveText(
-        JSON.stringify(
-          readLoggingConfig()?.redactSensitive === "off" ? record : redactSecrets(record),
-        ),
-      );
+      const line = redactSensitiveText(JSON.stringify(redactLogRecordForTransport(record)));
       const payload = `${line}\n`;
       const payloadBytes = Buffer.byteLength(payload, "utf8");
       const nextBytes = currentFileBytes + payloadBytes;
