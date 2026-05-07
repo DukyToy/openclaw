@@ -63,6 +63,8 @@ function expectNpmInstallIntoRoot(params: { calls: unknown[][]; npmRoot: string 
     "npm",
     "install",
     "--omit=dev",
+    "--omit=peer",
+    "--legacy-peer-deps",
     "--loglevel=error",
     "--ignore-scripts",
     "--no-audit",
@@ -922,6 +924,9 @@ describe("installPluginFromNpmSpec", () => {
         };
       }
       if (argv[0] === "npm" && argv[1] === "uninstall") {
+        if (!argv.includes("--legacy-peer-deps")) {
+          fs.mkdirSync(path.join(npmRoot, "node_modules", "openclaw"), { recursive: true });
+        }
         return successfulSpawn("");
       }
       throw new Error(`unexpected command: ${argv.join(" ")}`);
@@ -945,6 +950,9 @@ describe("installPluginFromNpmSpec", () => {
       dependencies: {},
     });
     expect(fs.lstatSync(peerLink).isSymbolicLink()).toBe(true);
+    await expect(
+      fs.promises.access(path.join(npmRoot, "node_modules", "openclaw")),
+    ).rejects.toThrow();
   });
 
   it("rolls back installed npm package debris when security scan blocks the plugin", async () => {
