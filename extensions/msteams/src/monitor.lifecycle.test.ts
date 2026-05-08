@@ -125,24 +125,22 @@ vi.mock("express", () => {
 const registerMSTeamsHandlers = vi.hoisted(() =>
   vi.fn<RegisterMSTeamsHandlersMock>((handler) => handler),
 );
-const createMSTeamsAdapter = vi.hoisted(() =>
-  vi.fn(() => ({
-    process: vi.fn(async () => {}),
-  })),
-);
-const jwtValidate = vi.hoisted(() => vi.fn().mockResolvedValue(true));
 const loadMSTeamsSdkWithAuth = vi.hoisted(() =>
   vi.fn(async () => ({
-    sdk: {
-      ActivityHandler: function ActivityHandler() {},
-      MsalTokenProvider: function MsalTokenProvider() {},
-      authorizeJWT:
-        () => (_req: unknown, _res: unknown, next: ((err?: unknown) => void) | undefined) =>
-          next?.(),
+    app: {
+      on: vi.fn(),
+      initialize: vi.fn(async () => {}),
+      tokenManager: {
+        getBotToken: vi.fn(async () => ({ toString: (): string => "bot-token" })),
+        getGraphToken: vi.fn(async () => ({ toString: (): string => "graph-token" })),
+      },
     },
-    authConfig: {},
   })),
 );
+
+vi.mock("@microsoft/teams.apps", () => ({
+  ExpressAdapter: vi.fn(),
+}));
 
 vi.mock("./monitor-handler.js", () => ({
   registerMSTeamsHandlers,
@@ -159,13 +157,14 @@ vi.mock("./resolve-allowlist.js", () => ({
 }));
 
 vi.mock("./sdk.js", () => ({
-  createMSTeamsAdapter: () => createMSTeamsAdapter(),
   loadMSTeamsSdkWithAuth: () => loadMSTeamsSdkWithAuth(),
   createMSTeamsTokenProvider: () => ({
     getAccessToken: vi.fn().mockResolvedValue("mock-token"),
   }),
-  createBotFrameworkJwtValidator: vi.fn().mockResolvedValue({
-    validate: jwtValidate,
+  createMSTeamsExpressAdapter: vi.fn().mockResolvedValue({
+    registerRoute: vi.fn(),
+    start: vi.fn().mockResolvedValue(undefined),
+    stop: vi.fn().mockResolvedValue(undefined),
   }),
 }));
 
@@ -254,7 +253,6 @@ describe("monitorMSTeamsProvider lifecycle", () => {
     isDangerousNameMatchingEnabled.mockReset().mockReturnValue(false);
     resolveAllowlistMocks.resolveMSTeamsChannelAllowlist.mockReset().mockResolvedValue([]);
     resolveAllowlistMocks.resolveMSTeamsUserAllowlist.mockReset().mockResolvedValue([]);
-    jwtValidate.mockReset().mockResolvedValue(true);
   });
 
   it("stays active until aborted", async () => {
@@ -293,7 +291,7 @@ describe("monitorMSTeamsProvider lifecycle", () => {
     ).rejects.toThrow(/EADDRINUSE/);
   });
 
-  it("runs JWT validation before JSON body parsing", async () => {
+  it("rejects requests without Bearer token before SDK route", async () => {
     const abort = new AbortController();
     const task = monitorMSTeamsProvider({
       cfg: createConfig(0),
@@ -306,37 +304,34 @@ describe("monitorMSTeamsProvider lifecycle", () => {
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
     const app = expressControl.apps.at(-1);
-    if (!app) {
-      throw new Error("expected Express app to be created");
-    }
-    expect(app.use).toHaveBeenCalledTimes(4);
+    expect(app).toBeDefined();
+    // Two middlewares are installed before the SDK route registers:
+    // [0] = `express.json({ limit })` — caps inbound bodies before any handler
+    //       parses them (forces the SDK's later json() to be a no-op).
+    // [1] = bearer-presence gate — rejects unauthenticated requests cheaply.
+    expect(app!.use.mock.calls.length).toBeGreaterThanOrEqual(2);
 
-    const jsonMiddleware = vi.mocked((await import("express")).json).mock.results[0]?.value;
-    if (typeof jsonMiddleware !== "function") {
-      throw new Error("expected Express JSON middleware");
-    }
-    expect(app.use.mock.calls[1]?.[0]).not.toBe(jsonMiddleware);
-    expect(app.use.mock.calls[2]?.[0]).toBe(jsonMiddleware);
-
-    const jwtMiddleware = app.use.mock.calls[1]?.[0] as (
+    const bearerMiddleware = app!.use.mock.calls[1]?.[0] as (
       req: Request,
       res: Response,
       next: (err?: unknown) => void,
     ) => void;
-    const next = vi.fn();
-    jwtMiddleware(
-      { headers: { authorization: "Bearer token" } } as Request,
-      {
-        status: vi.fn().mockReturnThis(),
-        json: vi.fn(),
-      } as unknown as Response,
-      next,
-    );
 
-    await vi.waitFor(() => {
-      expect(jwtValidate).toHaveBeenCalledWith("Bearer token");
-      expect(next).toHaveBeenCalledTimes(1);
-    });
+    // Request without Bearer token should be rejected
+    const statusFn = vi.fn().mockReturnValue({ json: vi.fn() });
+    const next = vi.fn();
+    bearerMiddleware({ headers: {} } as Request, { status: statusFn } as unknown as Response, next);
+    expect(statusFn).toHaveBeenCalledWith(401);
+    expect(next).not.toHaveBeenCalled();
+
+    // Request with Bearer token should pass through
+    const next2 = vi.fn();
+    bearerMiddleware(
+      { headers: { authorization: "Bearer valid-token" } } as Request,
+      {} as Response,
+      next2,
+    );
+    expect(next2).toHaveBeenCalledTimes(1);
 
     abort.abort();
     await task;
