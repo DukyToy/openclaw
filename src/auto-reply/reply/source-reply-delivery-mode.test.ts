@@ -462,4 +462,81 @@ describe("isCommandSourceTurn", () => {
     expect(isCommandSourceTurn({ ChatType: "group" })).toBe(false);
     expect(isCommandSourceTurn({ CommandSource: undefined, CommandBody: "/new" })).toBe(false);
   });
+
+  it("uses BodyForCommands as the canonical command-parsing field over CommandBody/RawBody/Body", () => {
+    // templating.ts:54-62 documents BodyForCommands as canonical with explicit
+    // "Prefer this over CommandBody/RawBody when set". Pin that precedence
+    // here so a future regression in the predicate cannot silently fall back
+    // to a stale CommandBody/RawBody/Body when BodyForCommands has the
+    // canonical command text.
+    expect(
+      isCommandSourceTurn({
+        CommandSource: "text",
+        BodyForCommands: "/new",
+        CommandBody: "stale chat",
+        RawBody: "older chat",
+        Body: "older chat",
+      }),
+    ).toBe(true);
+    // Conversely: BodyForCommands is the source of truth even when the lower-
+    // precedence fields look like commands. If the canonical field says
+    // "hello" the turn is NOT a command turn, regardless of the legacy fields.
+    expect(
+      isCommandSourceTurn({
+        CommandSource: "text",
+        BodyForCommands: "hello",
+        CommandBody: "/new",
+        RawBody: "/new",
+        Body: "/new",
+      }),
+    ).toBe(false);
+  });
+
+  it("falls back through RawBody when BodyForCommands and CommandBody are absent", () => {
+    // RawBody is the legacy alias for CommandBody (templating.ts:50-53).
+    // Channels that haven't migrated to the modern fields populate RawBody
+    // only; the predicate must still detect the slash command there.
+    expect(isCommandSourceTurn({ CommandSource: "text", RawBody: "/help" })).toBe(true);
+    expect(isCommandSourceTurn({ CommandSource: "text", RawBody: "no slash" })).toBe(false);
+  });
+
+  it("detects the reset-tail flow where Body/RawBody/CommandBody/BodyForCommands all mutate in lockstep", () => {
+    // commands-reset.ts:13-22 (applyAcpResetTailContext) overwrites Body,
+    // RawBody, CommandBody, BodyForCommands, BodyForAgent, and BodyStripped
+    // with the post-reset tail in lockstep. Whatever the tail looks like
+    // post-reset must round-trip through the 4-field predicate identically.
+    // Pin two scenarios: a slash-command tail keeps the bypass on, a chat
+    // tail turns it off — covering both directions of the boolean.
+    const slashTail = {
+      CommandSource: "text" as const,
+      Body: "/new",
+      RawBody: "/new",
+      CommandBody: "/new",
+      BodyForCommands: "/new",
+    };
+    expect(isCommandSourceTurn(slashTail)).toBe(true);
+
+    const chatTail = {
+      CommandSource: "text" as const,
+      Body: "thanks",
+      RawBody: "thanks",
+      CommandBody: "thanks",
+      BodyForCommands: "thanks",
+    };
+    expect(isCommandSourceTurn(chatTail)).toBe(false);
+
+    // Asymmetry pin: if a future change leaves only BodyForCommands +
+    // BodyStripped touched on session reset (matching session-reset-model.ts
+    // behavior described in PR #77325 review), the predicate must still
+    // honor the canonical field.
+    expect(
+      isCommandSourceTurn({
+        CommandSource: "text",
+        BodyForCommands: "/status",
+        Body: "stale",
+        RawBody: "stale",
+        CommandBody: "stale",
+      }),
+    ).toBe(true);
+  });
 });

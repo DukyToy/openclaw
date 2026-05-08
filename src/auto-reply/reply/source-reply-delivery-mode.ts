@@ -7,7 +7,9 @@ import type { SourceReplyDeliveryMode } from "../get-reply-options.types.js";
 export type SourceReplyDeliveryModeContext = {
   ChatType?: string;
   CommandSource?: "text" | "native";
+  BodyForCommands?: string;
   CommandBody?: string;
+  RawBody?: string;
   Body?: string;
 };
 
@@ -22,13 +24,24 @@ export type SourceReplyDeliveryModeContext = {
  *   and Tlon set `CommandSource: "text"` for every inbound message, so this
  *   prong additionally requires a slash-command body to avoid widening the
  *   bypass to normal user messages on those channels.
+ *
+ * Body precedence matches the canonical command-parsing field documented in
+ * `src/auto-reply/templating.ts`: `BodyForCommands` is the clean
+ * command-parsing text and overrides `CommandBody` / `RawBody` / `Body` when
+ * set. Aligns with the 4-field idiom already used in `get-reply.ts`,
+ * `session.ts`, and `get-reply-fast-path.ts` so a turn whose `BodyForCommands`
+ * was sanitized post-finalization (`inbound-context.ts`) or rewritten on
+ * session reset (`session-reset-model.ts`) is still detected as a command
+ * source turn.
  */
 export function isCommandSourceTurn(ctx: SourceReplyDeliveryModeContext): boolean {
   if (ctx.CommandSource === "native") {
     return true;
   }
   if (ctx.CommandSource === "text") {
-    return isCommandMessage(ctx.CommandBody ?? ctx.Body ?? "");
+    return isCommandMessage(
+      ctx.BodyForCommands ?? ctx.CommandBody ?? ctx.RawBody ?? ctx.Body ?? "",
+    );
   }
   return false;
 }
