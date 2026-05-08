@@ -16,6 +16,7 @@ import {
   resetDiagnosticEventsForTest,
   type DiagnosticEventPayload,
 } from "../../infra/diagnostic-events.js";
+import { peekSystemEvents, resetSystemEventsForTest } from "../../infra/system-events.js";
 import {
   clearMemoryPluginState,
   registerMemoryCapability,
@@ -152,6 +153,7 @@ type RunWithModelFallbackParams = {
 beforeEach(() => {
   clearRuntimeConfigSnapshot();
   resetDiagnosticEventsForTest();
+  resetSystemEventsForTest();
   embeddedRunTesting.resetActiveEmbeddedRuns();
   replyRunRegistryTesting.resetReplyRunRegistry();
   runEmbeddedPiAgentMock.mockClear();
@@ -186,6 +188,7 @@ beforeEach(() => {
 afterEach(() => {
   clearRuntimeConfigSnapshot();
   resetDiagnosticEventsForTest();
+  resetSystemEventsForTest();
   vi.useRealTimers();
   clearMemoryPluginState();
   replyRunRegistryTesting.resetReplyRunRegistry();
@@ -253,6 +256,8 @@ describe("runReplyAgent auto-compaction token update", () => {
     agentMeta: Record<string, unknown>;
     collectDiagnostics?: boolean;
     tmpPrefix: string;
+    config?: Record<string, unknown>;
+    workspaceDir?: string;
   }) {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), params.tmpPrefix));
     const storePath = path.join(tmp, "sessions.json");
@@ -281,6 +286,8 @@ describe("runReplyAgent auto-compaction token update", () => {
     const { typing, sessionCtx, resolvedQueue, followupRun } = createBaseRun({
       storePath,
       sessionEntry,
+      config: params.config,
+      workspaceDir: params.workspaceDir,
     });
 
     try {
@@ -439,6 +446,44 @@ describe("runReplyAgent auto-compaction token update", () => {
         used: 81_000,
       },
     });
+  });
+
+  it("reads post-compaction context from the queued workspace instead of process cwd", async () => {
+    const workspaceDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "openclaw-post-compaction-workspace-"),
+    );
+    const cwdDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-post-compaction-cwd-"));
+    await fs.writeFile(
+      path.join(workspaceDir, "AGENTS.md"),
+      [
+        "## Session Startup",
+        "Read the queued workspace startup file.",
+        "",
+        "## Red Lines",
+        "Never use the process cwd for this refresh.",
+      ].join("\n"),
+      "utf-8",
+    );
+
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(cwdDir);
+    try {
+      const { sessionKey } = await runBaseReplyWithAgentMeta({
+        tmpPrefix: "openclaw-post-compaction-workspace-root-",
+        workspaceDir,
+        agentMeta: {
+          compactionCount: 1,
+          lastCallUsage: { input: 10_000, output: 500, total: 10_500 },
+        },
+      });
+
+      await vi.waitFor(() => {
+        const events = peekSystemEvents(sessionKey);
+        expect(events[0]).toContain("Post-compaction context refresh");
+        expect(events[0]).toContain("Read the queued workspace startup file.");
+      });
+    } finally {
+      cwdSpy.mockRestore();
+    }
   });
 });
 
