@@ -154,6 +154,11 @@ describe("agentCliCommand", () => {
       await agentCliCommand({ message: "hi", to: "+1555" }, runtime);
 
       expect(callGateway).toHaveBeenCalledTimes(1);
+      expect(callGateway.mock.calls[0]?.[0]).toMatchObject({
+        clientName: "cli",
+        mode: "cli",
+      });
+      expect(callGateway.mock.calls[0]?.[0]).not.toHaveProperty("scopes");
       expect(callGateway.mock.calls[0]?.[0]?.params).not.toHaveProperty("cleanupBundleMcpOnRunEnd");
       expect(agentCommand).not.toHaveBeenCalled();
       expect(runtime.log).toHaveBeenCalledWith("hello");
@@ -204,6 +209,9 @@ describe("agentCliCommand", () => {
 
       expect(callGateway).toHaveBeenCalledTimes(1);
       expect(callGateway.mock.calls[0]?.[0]).toMatchObject({
+        clientName: "gateway-client",
+        mode: "backend",
+        scopes: ["operator.admin"],
         params: {
           model: "ollama/qwen3.5:9b",
         },
