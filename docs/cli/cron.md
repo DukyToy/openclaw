@@ -153,6 +153,15 @@ Retention and pruning are controlled in config:
 - `cron.sessionRetention` (default `24h`) prunes completed isolated run sessions.
 - `cron.runLog.maxBytes` and `cron.runLog.keepLines` prune `~/.openclaw/cron/runs/<jobId>.jsonl`.
 
+## Ghost-run warnings
+
+For main-session `systemEvent` jobs that use `wakeMode: "next-heartbeat"`, cron may finish quickly after handing work to the next heartbeat. OpenClaw annotates very fast successful handoffs with `possible-main-next-heartbeat-ghost-run` in the run log so operators know the scheduler accepted the handoff but did not prove agent processing completed in that cron run.
+
+- `cron.ghostRunWarningThresholdMs` controls the fast-run threshold in milliseconds.
+- Default: `50`.
+- Set `cron.ghostRunWarningThresholdMs: 0` to disable this warning.
+- Increase the threshold if your environment has slower handoff bookkeeping and you still want these runs flagged.
+
 ## Migrating older jobs
 
 <Note>
