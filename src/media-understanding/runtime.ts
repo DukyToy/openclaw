@@ -1,6 +1,6 @@
 import path from "node:path";
 import { readLocalFileSafely } from "../infra/fs-safe.js";
-import { normalizeMediaProviderId } from "./provider-registry.js";
+import { buildMediaUnderstandingRegistry, getMediaUnderstandingProvider } from "./provider-registry.js";
 import { findDecisionReason, normalizeDecisionReason } from "./runner.entries.js";
 import {
   buildProviderRegistry,
@@ -12,6 +12,7 @@ import type {
   DescribeImageFileParams,
   DescribeImageFileWithModelParams,
   DescribeVideoFileParams,
+  ExtractStructuredWithModelParams,
   RunMediaUnderstandingFileParams,
   RunMediaUnderstandingFileResult,
   TranscribeAudioFileParams,
@@ -20,6 +21,7 @@ export type {
   DescribeImageFileParams,
   DescribeImageFileWithModelParams,
   DescribeVideoFileParams,
+  ExtractStructuredWithModelParams,
   RunMediaUnderstandingFileParams,
   RunMediaUnderstandingFileResult,
   TranscribeAudioFileParams,
@@ -45,6 +47,10 @@ function buildFileContext(params: { filePath: string; mime?: string }) {
     MediaPath: params.filePath,
     MediaType: params.mime,
   };
+}
+
+function hasStructuredImageInput(input: ExtractStructuredWithModelParams["input"]): boolean {
+  return input.some((entry) => entry.type === "image");
 }
 
 export async function runMediaUnderstandingFile(
@@ -151,8 +157,10 @@ export async function describeImageFile(
 
 export async function describeImageFileWithModel(params: DescribeImageFileWithModelParams) {
   const timeoutMs = params.timeoutMs ?? 30_000;
-  const providerRegistry = buildProviderRegistry(undefined, params.cfg);
-  const provider = providerRegistry.get(normalizeMediaProviderId(params.provider));
+  const provider = getMediaUnderstandingProvider(
+    params.provider,
+    buildMediaUnderstandingRegistry(undefined, params.cfg),
+  );
   if (!provider?.describeImage) {
     throw new Error(`Provider does not support image analysis: ${params.provider}`);
   }
@@ -165,6 +173,35 @@ export async function describeImageFileWithModel(params: DescribeImageFileWithMo
     model: params.model,
     prompt: params.prompt,
     maxTokens: params.maxTokens,
+    timeoutMs,
+    cfg: params.cfg,
+    agentDir: params.agentDir ?? "",
+  });
+}
+
+export async function extractStructuredWithModel(params: ExtractStructuredWithModelParams) {
+  const timeoutMs = params.timeoutMs ?? 30_000;
+  if (!hasStructuredImageInput(params.input)) {
+    throw new Error("Structured extraction requires at least one image input.");
+  }
+  const provider = getMediaUnderstandingProvider(
+    params.provider,
+    buildMediaUnderstandingRegistry(undefined, params.cfg),
+  );
+  if (!provider?.extractStructured) {
+    throw new Error(`Provider does not support structured extraction: ${params.provider}`);
+  }
+  return await provider.extractStructured({
+    input: params.input,
+    instructions: params.instructions,
+    schemaName: params.schemaName,
+    jsonSchema: params.jsonSchema,
+    jsonMode: params.jsonMode,
+    provider: params.provider,
+    model: params.model,
+    profile: params.profile,
+    preferredProfile: params.preferredProfile,
+    authStore: params.authStore,
     timeoutMs,
     cfg: params.cfg,
     agentDir: params.agentDir ?? "",
