@@ -72,18 +72,18 @@ Per-agent override (optional):
 
 ### Field behavior
 
-| Field                            | Default | Effect                                                                                                                          |
-| -------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`                        | `false` | Master switch for the rolling-history detectors. Setting `false` also disables the post-compaction guard.                       |
-| `historySize`                    | `30`    | Number of recent tool calls kept for analysis.                                                                                  |
-| `warningThreshold`               | `10`    | Threshold before a pattern is classified as warning-only.                                                                       |
-| `criticalThreshold`              | `20`    | Threshold for blocking repetitive loop patterns.                                                                                |
-| `unknownToolThreshold`           | `10`    | Block repeated calls to the same unavailable tool after this many misses.                                                       |
-| `globalCircuitBreakerThreshold`  | `30`    | Global no-progress breaker threshold across all detectors.                                                                      |
-| `detectors.genericRepeat`        | `true`  | Detects repeated same-tool + same-params patterns.                                                                              |
-| `detectors.knownPollNoProgress`  | `true`  | Detects known polling-like patterns with no state change.                                                                       |
-| `detectors.pingPong`             | `true`  | Detects alternating ping-pong patterns.                                                                                         |
-| `postCompactionGuard.windowSize` | `3`     | Number of post-compaction tool calls during which the guard stays armed and the count of identical triples that aborts the run. |
+| Field                            | Default | Effect                                                                                                                                                                                                                                                                                                            |
+| -------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                        | `false` | Master switch. `true` enables enforcement (warnings, suppressions, model-context advisories) and diagnostic logging. `false` disables enforcement and the post-compaction guard, but detector analysis still runs to emit `[loop-detection-diag]` INFO lines (see [Diagnostic mode](#diagnostic-mode-always-on)). |
+| `historySize`                    | `30`    | Number of recent tool calls kept for analysis.                                                                                                                                                                                                                                                                    |
+| `warningThreshold`               | `10`    | Threshold before a pattern is classified as warning-only.                                                                                                                                                                                                                                                         |
+| `criticalThreshold`              | `20`    | Threshold for blocking repetitive loop patterns.                                                                                                                                                                                                                                                                  |
+| `unknownToolThreshold`           | `10`    | Block repeated calls to the same unavailable tool after this many misses.                                                                                                                                                                                                                                         |
+| `globalCircuitBreakerThreshold`  | `30`    | Global no-progress breaker threshold across all detectors.                                                                                                                                                                                                                                                        |
+| `detectors.genericRepeat`        | `true`  | Detects repeated same-tool + same-params patterns.                                                                                                                                                                                                                                                                |
+| `detectors.knownPollNoProgress`  | `true`  | Detects known polling-like patterns with no state change.                                                                                                                                                                                                                                                         |
+| `detectors.pingPong`             | `true`  | Detects alternating ping-pong patterns.                                                                                                                                                                                                                                                                           |
+| `postCompactionGuard.windowSize` | `3`     | Number of post-compaction tool calls during which the guard stays armed and the count of identical triples that aborts the run.                                                                                                                                                                                   |
 
 For `exec`, no-progress checks compare stable command outcomes and ignore volatile runtime metadata such as duration, PID, session ID, and working directory. When a run id is available, recent tool-call history is evaluated only within that run so scheduled heartbeat cycles and fresh runs do not inherit stale loop counts from earlier runs.
 
@@ -135,6 +135,16 @@ When a loop is detected, OpenClaw reports a loop event and either dampens or blo
 - Suppression follows when patterns persist past the warning threshold.
 - Critical thresholds block the next tool-cycle and surface a clear loop-detection reason in the run record.
 - The post-compaction guard emits `compaction_loop_persisted` errors with the offending tool name and identical-call count.
+
+### Diagnostic mode (always-on)
+
+Even when `tools.loopDetection.enabled: false`, the detector still runs its analysis and emits an INFO-level diagnostic line whenever a loop _would_ have fired. The line is tagged `[loop-detection-diag]` and includes the detector kind, severity that would have applied, current count, and the deduplication key:
+
+```
+[loop-detection-diag] tool=read detector=generic_repeat would-fire=warning count=10 warningKey=generic:read:abc123 (detection disabled — set tools.loopDetection.enabled=true to enforce)
+```
+
+The dedupe cache is a bounded FIFO of 256 distinct `warningKey` entries per process: each key is logged at most once until it is evicted (when the cache is full and a new key arrives, the oldest-inserted key is dropped and could log again on its next occurrence). Repeated hits on an existing key do not refresh its position. This makes silent loops visible in `journalctl` without enabling enforcement, so operators can audit how often detection would have fired before opting in.
 
 ## Related
 
