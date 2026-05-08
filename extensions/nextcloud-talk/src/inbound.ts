@@ -79,15 +79,17 @@ export function parseStructuredNextcloudTalkBody(raw: string): ParsedNextcloudTa
             : undefined,
       name: typeof value?.name === "string" ? value.name : undefined,
     }));
-    // Strip placeholder tokens like `{mention0}` or `{mention-user1}` injected by
-    // Nextcloud Talk so that command parsing and agent dispatch see clean text.
-    const placeholderKeys = Object.keys(parameters);
-    const text =
-      placeholderKeys.length > 0
-        ? placeholderKeys
-            .reduce((acc, key) => acc.replace(new RegExp(`\\{${key}\\}`, "g"), ""), rawMessage)
-            .trim()
-        : rawMessage.trim();
+    // Strip bot-mention placeholders (`{mention0}`, `{mention-user1}`) so that
+    // command parsing and agent dispatch see clean text. Non-user rich objects
+    // (calls, files, links) are substituted with their display name so the
+    // agent still sees the content the user saw.
+    const text = mentionEntries
+      .reduce((acc, entry) => {
+        const isUser = (entry.type ?? "").toLowerCase() === "user";
+        const replacement = isUser ? "" : (entry.name ?? "");
+        return acc.replace(new RegExp(`\\{${entry.key}\\}`, "g"), replacement);
+      }, rawMessage)
+      .trim();
     return { text, structured: true, mentionEntries };
   } catch {
     return { text: raw, structured: false, mentionEntries: [] };
@@ -99,7 +101,6 @@ export function resolveExplicitNextcloudTalkMention(params: {
   account: ResolvedNextcloudTalkAccount;
 }): boolean {
   const configuredApiUser = params.account.config.apiUser?.trim().toLowerCase();
-  const configuredName = params.account.name?.trim().toLowerCase();
   const accountId = params.account.accountId.trim().toLowerCase();
   const expectedIds = new Set<string>();
   if (accountId) expectedIds.add(accountId);
@@ -108,7 +109,6 @@ export function resolveExplicitNextcloudTalkMention(params: {
     const apiLocalPart = configuredApiUser.split("@")[0]?.trim();
     if (apiLocalPart) expectedIds.add(apiLocalPart.toLowerCase());
   }
-  if (configuredName) expectedIds.add(configuredName);
 
   return params.mentionEntries.some((entry) => {
     if ((entry.type ?? "").toLowerCase() !== "user") {

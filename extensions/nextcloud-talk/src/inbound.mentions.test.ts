@@ -120,6 +120,33 @@ describe("parseStructuredNextcloudTalkBody", () => {
     );
     expect(result.text).toBe("and");
   });
+
+  it("substitutes non-user rich objects with their display name instead of stripping", () => {
+    // Talk webhooks use the same placeholder mechanism for calls, files, and
+    // links. Their `name` is the text the user saw; dropping it would lose
+    // content visible in the chat view.
+    const raw = JSON.stringify({
+      message: "look at {obj1} and {mention0}",
+      parameters: {
+        obj1: { type: "call", name: "Daily standup" },
+        mention0: { type: "user", id: "agent" },
+      },
+    });
+    const result = parseStructuredNextcloudTalkBody(raw);
+    expect(result.text).toBe("look at Daily standup and");
+    expect(result.structured).toBe(true);
+  });
+
+  it("strips non-user rich object placeholder when it has no name", () => {
+    const raw = JSON.stringify({
+      message: "see {obj1}",
+      parameters: {
+        obj1: { type: "file" },
+      },
+    });
+    const result = parseStructuredNextcloudTalkBody(raw);
+    expect(result.text).toBe("see");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -218,11 +245,13 @@ describe("resolveExplicitNextcloudTalkMention", () => {
     expect(result).toBe(true);
   });
 
-  it("matches via configured account name", () => {
+  it("does not match via account display name (UI label is not a stable identifier)", () => {
+    // account.name is a CLI/UI label — matching it would let any user with the
+    // same display name satisfy requireMention in an allowlisted room.
     const result = resolveExplicitNextcloudTalkMention({
       mentionEntries: [{ key: "m0", type: "user", name: "iClaw" }],
       account: makeAccount({ name: "iClaw" }),
     });
-    expect(result).toBe(true);
+    expect(result).toBe(false);
   });
 });
