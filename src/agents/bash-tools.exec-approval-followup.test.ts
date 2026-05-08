@@ -106,6 +106,11 @@ describe("exec approval followup", () => {
       }),
       { expectFinal: true },
     );
+    const followupArgs = vi.mocked(callGatewayTool).mock.calls[0]?.[2] as
+      | { directDelivery?: boolean; directDeliveryText?: string }
+      | undefined;
+    expect(followupArgs?.directDelivery).not.toBe(true);
+    expect(followupArgs?.directDeliveryText).toBeUndefined();
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
