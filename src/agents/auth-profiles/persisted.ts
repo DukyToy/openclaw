@@ -867,16 +867,72 @@ function buildPersistedAuthProfileFilePayload(params: {
   };
 }
 
-function rewritePersistedInlineOAuthSecrets(params: {
-  authPath: string;
-  raw: unknown;
-  store: AuthProfileStore;
-  agentDir?: string;
-}): void {
-  if (!Object.values(params.store.profiles).some(hasInlinePersistableOAuthSecrets)) {
-    return;
+function resolveAuthStoreLockPathSync(authPath: string): string {
+  const resolved = path.resolve(authPath);
+  const dir = path.dirname(resolved);
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    return `${path.join(fs.realpathSync(dir), path.basename(resolved))}.lock`;
+  } catch {
+    return `${resolved}.lock`;
   }
-  saveJsonFile(params.authPath, buildPersistedAuthProfileFilePayload(params));
+}
+
+function withAuthStoreRewriteLockSync(authPath: string, fn: () => void): boolean {
+  const lockPath = resolveAuthStoreLockPathSync(authPath);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(lockPath, "wx", 0o600);
+    fs.writeFileSync(
+      fd,
+      `${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }, null, 2)}\n`,
+      "utf8",
+    );
+    fn();
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      return false;
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best effort only.
+      }
+      try {
+        fs.rmSync(lockPath, { force: true });
+      } catch {
+        // Best effort only.
+      }
+    }
+  }
+}
+
+function rewritePersistedInlineOAuthSecrets(params: { authPath: string; agentDir?: string }): void {
+  withAuthStoreRewriteLockSync(params.authPath, () => {
+    const raw = loadJsonFile(params.authPath);
+    const store = coercePersistedAuthProfileStore(raw);
+    if (!store) {
+      return;
+    }
+    const merged = {
+      ...store,
+      ...mergeAuthProfileState(
+        coerceAuthProfileState(raw),
+        loadPersistedAuthProfileState(params.agentDir),
+      ),
+    };
+    if (!Object.values(merged.profiles).some(hasInlinePersistableOAuthSecrets)) {
+      return;
+    }
+    saveJsonFile(
+      params.authPath,
+      buildPersistedAuthProfileFilePayload({ store: merged, raw, agentDir: params.agentDir }),
+    );
+  });
 }
 
 export function loadPersistedAuthProfileStore(
@@ -895,10 +951,11 @@ export function loadPersistedAuthProfileStore(
   };
   if (
     options?.rewriteInlineOAuthSecrets === true &&
-    process.env.OPENCLAW_AUTH_STORE_READONLY !== "1"
+    process.env.OPENCLAW_AUTH_STORE_READONLY !== "1" &&
+    Object.values(merged.profiles).some(hasInlinePersistableOAuthSecrets)
   ) {
     try {
-      rewritePersistedInlineOAuthSecrets({ authPath, raw, store: merged, agentDir });
+      rewritePersistedInlineOAuthSecrets({ authPath, agentDir });
     } catch (err) {
       log.warn("failed to rewrite inline oauth auth profile secrets", { err, authPath });
     }

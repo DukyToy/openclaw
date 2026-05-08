@@ -46,6 +46,10 @@ function resolvePersistedOAuthSecretPath(refId: string): string {
   return path.join(resolveOAuthDir(), "auth-profiles", `${refId}.json`);
 }
 
+function resolveAuthStoreLockPath(authPath: string): string {
+  return `${path.join(fs.realpathSync(path.dirname(authPath)), path.basename(authPath))}.lock`;
+}
+
 describe("promoteAuthProfileInOrder", () => {
   it("omits inline openai-codex oauth secrets from persisted auth profile files", () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-auth-profile-metadata-"));
@@ -473,6 +477,73 @@ describe("promoteAuthProfileInOrder", () => {
         idToken: "existing-id-token",
       });
     } finally {
+      if (previousStateDir === undefined) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not rewrite inline openai-codex oauth secrets while the auth store lock is held", () => {
+    const stateDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "openclaw-auth-profile-locked-rewrite-"),
+    );
+    const agentDir = path.join(stateDir, "agents", "main", "agent");
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+    let lockFd: number | undefined;
+    try {
+      fs.mkdirSync(agentDir, { recursive: true });
+      const profileId = "openai-codex:default";
+      const authPath = resolveAuthStorePath(agentDir);
+      const expires = Date.now() + 60 * 60 * 1000;
+      fs.writeFileSync(
+        authPath,
+        `${JSON.stringify(
+          {
+            version: AUTH_STORE_VERSION,
+            profiles: {
+              [profileId]: {
+                type: "oauth",
+                provider: "openai-codex",
+                access: "locked-access-token",
+                refresh: "locked-refresh-token",
+                expires,
+              },
+            },
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      const before = fs.readFileSync(authPath, "utf8");
+      const lockPath = resolveAuthStoreLockPath(authPath);
+      lockFd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeFileSync(
+        lockFd,
+        `${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }, null, 2)}\n`,
+        "utf8",
+      );
+
+      expect(
+        loadAuthProfileStoreForRuntime(agentDir, { externalCli: { mode: "none" } }).profiles[
+          profileId
+        ],
+      ).toMatchObject({
+        type: "oauth",
+        provider: "openai-codex",
+        access: "locked-access-token",
+        refresh: "locked-refresh-token",
+      });
+
+      expect(fs.readFileSync(authPath, "utf8")).toBe(before);
+    } finally {
+      if (lockFd !== undefined) {
+        fs.closeSync(lockFd);
+        fs.rmSync(resolveAuthStoreLockPath(resolveAuthStorePath(agentDir)), { force: true });
+      }
       if (previousStateDir === undefined) {
         delete process.env.OPENCLAW_STATE_DIR;
       } else {
