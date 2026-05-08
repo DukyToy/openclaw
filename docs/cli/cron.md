@@ -161,6 +161,7 @@ For main-session `systemEvent` jobs that use `wakeMode: "next-heartbeat"`, cron 
 - Default: `50`.
 - Set `cron.ghostRunWarningThresholdMs: 0` to disable this warning.
 - Increase the threshold if your environment has slower handoff bookkeeping and you still want these runs flagged.
+- Check `openclaw cron runs --id <job-id>` or the job's run-log JSONL for the `warnings` array when investigating this warning.
 
 ## Migrating older jobs
 

@@ -1223,7 +1223,7 @@ Current builds no longer include the TCP bridge. Nodes connect over the Gateway 
 ```
 
 - `sessionRetention`: how long to keep completed isolated cron run sessions before pruning from `sessions.json`. Also controls cleanup of archived deleted cron transcripts. Default: `24h`; set `false` to disable.
-- `ghostRunWarningThresholdMs`: threshold in milliseconds for annotating very fast successful main-session `systemEvent` jobs using `wakeMode: "next-heartbeat"` with `possible-main-next-heartbeat-ghost-run`. Default: `50`; set `0` to disable.
+- `ghostRunWarningThresholdMs`: threshold in milliseconds for annotating very fast successful main-session `systemEvent` jobs using `wakeMode: "next-heartbeat"` with `possible-main-next-heartbeat-ghost-run` in the run-log `warnings` array. Default: `50`; set `0` to disable.
 - `runLog.maxBytes`: max size per run log file (`cron/runs/<jobId>.jsonl`) before pruning. Default: `2_000_000` bytes.
 - `runLog.keepLines`: newest lines retained when run-log pruning is triggered. Default: `2000`.
 - `webhookToken`: bearer token used for cron webhook POST delivery (`delivery.mode = "webhook"`), if omitted no auth header is sent.

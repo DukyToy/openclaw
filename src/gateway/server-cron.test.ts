@@ -102,14 +102,27 @@ vi.mock("../plugins/hook-runner-global.js", () => ({
   getGlobalHookRunner: getGlobalHookRunnerMock,
 }));
 
-vi.mock("../logging.js", () => ({
-  getChildLogger: vi.fn(() => ({
+vi.mock("../logging.js", () => {
+  const subsystemLogger = {
     debug: loggerDebugMock,
     info: loggerInfoMock,
     warn: loggerWarnMock,
     error: loggerErrorMock,
-  })),
-}));
+    isEnabled: vi.fn(() => true),
+  };
+  return {
+    createSubsystemLogger: vi.fn(() => ({
+      ...subsystemLogger,
+      child: vi.fn(() => subsystemLogger),
+    })),
+    getChildLogger: vi.fn(() => ({
+      debug: loggerDebugMock,
+      info: loggerInfoMock,
+      warn: loggerWarnMock,
+      error: loggerErrorMock,
+    })),
+  };
+});
 
 import { readCronRunLogEntries, resolveCronRunLogPath } from "../cron/run-log.js";
 import { buildGatewayCronService } from "./server-cron.js";
