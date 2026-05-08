@@ -40,19 +40,23 @@ function isOpenAICodexModelRef(model: string | undefined): model is string {
   return normalizeString(model)?.startsWith("openai-codex/") === true;
 }
 
-function toCanonicalOpenAIModelRef(model: string): string | undefined {
-  if (!isOpenAICodexModelRef(model)) {
+function isOpenAIModelRef(model: string | undefined): model is string {
+  return normalizeString(model)?.startsWith("openai/") === true;
+}
+
+function toOpenAICodexModelRef(model: string): string | undefined {
+  if (!isOpenAIModelRef(model)) {
     return undefined;
   }
-  const modelId = model.slice("openai-codex/".length).trim();
-  return modelId ? `openai/${modelId}` : undefined;
+  const modelId = model.slice("openai/".length).trim();
+  return modelId ? `openai-codex/${modelId}` : undefined;
 }
 
 function toOpenAIModelId(model: string): string | undefined {
-  if (!isOpenAICodexModelRef(model)) {
+  if (!isOpenAIModelRef(model)) {
     return undefined;
   }
-  const modelId = model.slice("openai-codex/".length).trim();
+  const modelId = model.slice("openai/".length).trim();
   return modelId || undefined;
 }
 
@@ -74,7 +78,11 @@ function recordCodexModelHit(params: {
   model: string;
   runtime?: string;
 }): string | undefined {
-  const canonicalModel = toCanonicalOpenAIModelRef(params.model);
+  const runtime = normalizeString(params.runtime);
+  if (runtime !== "codex") {
+    return undefined;
+  }
+  const canonicalModel = toOpenAICodexModelRef(params.model);
   if (!canonicalModel) {
     return undefined;
   }
@@ -82,7 +90,7 @@ function recordCodexModelHit(params: {
     path: params.path,
     model: params.model,
     canonicalModel,
-    ...(params.runtime ? { runtime: params.runtime } : {}),
+    runtime,
   });
   return canonicalModel;
 }
@@ -97,7 +105,7 @@ function collectStringModelSlot(params: {
     return false;
   }
   const model = params.value.trim();
-  if (!model || !isOpenAICodexModelRef(model)) {
+  if (!model || !isOpenAIModelRef(model)) {
     return false;
   }
   return !!recordCodexModelHit({
@@ -141,31 +149,11 @@ function collectModelConfigSlot(params: {
         hits: params.hits,
         path: `${params.path}.fallbacks.${index}`,
         value: entry,
+        runtime: params.runtime,
       });
     }
   }
   return rewrotePrimary;
-}
-
-function collectModelsMapRefs(params: {
-  hits: CodexRouteHit[];
-  path: string;
-  models: unknown;
-}): void {
-  const record = asMutableRecord(params.models);
-  if (!record) {
-    return;
-  }
-  for (const modelRef of Object.keys(record)) {
-    if (!isOpenAICodexModelRef(modelRef)) {
-      continue;
-    }
-    recordCodexModelHit({
-      hits: params.hits,
-      path: `${params.path}.${modelRef}`,
-      model: modelRef,
-    });
-  }
 }
 
 function collectAgentModelRefs(params: {
@@ -173,7 +161,6 @@ function collectAgentModelRefs(params: {
   agent: unknown;
   path: string;
   runtime?: string;
-  collectModelsMap?: boolean;
 }): void {
   const agent = asMutableRecord(params.agent);
   if (!agent) {
@@ -208,13 +195,6 @@ function collectAgentModelRefs(params: {
     path: `${params.path}.compaction.memoryFlush.model`,
     value: asMutableRecord(compaction?.memoryFlush)?.model,
   });
-  if (params.collectModelsMap) {
-    collectModelsMapRefs({
-      hits: params.hits,
-      path: `${params.path}.models`,
-      models: agent.models,
-    });
-  }
 }
 
 function collectConfigModelRefs(cfg: OpenClawConfig, env?: NodeJS.ProcessEnv): CodexRouteHit[] {
@@ -226,7 +206,6 @@ function collectConfigModelRefs(cfg: OpenClawConfig, env?: NodeJS.ProcessEnv): C
     agent: defaults,
     path: "agents.defaults",
     runtime: resolveRuntime({ env, defaultsRuntime }),
-    collectModelsMap: true,
   });
 
   for (const [index, agent] of (cfg.agents?.list ?? []).entries()) {
@@ -300,9 +279,13 @@ function rewriteStringModelSlot(params: {
   if (!params.container) {
     return false;
   }
+  const runtime = normalizeString(params.runtime);
+  if (runtime !== "codex") {
+    return false;
+  }
   const value = params.container[params.key];
   const model = typeof value === "string" ? value.trim() : "";
-  if (!model || !isOpenAICodexModelRef(model)) {
+  if (!model || !isOpenAIModelRef(model)) {
     return false;
   }
   const canonicalModel = recordCodexModelHit({
@@ -359,6 +342,7 @@ function rewriteModelConfigSlot(params: {
         hits: params.hits,
         path: `${params.path}.fallbacks.${index}`,
         model,
+        runtime: params.runtime,
       });
       return canonicalModel ?? entry;
     });
@@ -366,35 +350,11 @@ function rewriteModelConfigSlot(params: {
   return rewrotePrimary;
 }
 
-function rewriteModelsMap(params: {
-  hits: CodexRouteHit[];
-  models: MutableRecord | undefined;
-  path: string;
-}): void {
-  if (!params.models) {
-    return;
-  }
-  for (const legacyRef of Object.keys(params.models)) {
-    const canonicalModel = toCanonicalOpenAIModelRef(legacyRef);
-    if (!canonicalModel) {
-      continue;
-    }
-    recordCodexModelHit({
-      hits: params.hits,
-      path: `${params.path}.${legacyRef}`,
-      model: legacyRef,
-    });
-    params.models[canonicalModel] ??= params.models[legacyRef] ?? {};
-    delete params.models[legacyRef];
-  }
-}
-
 function rewriteAgentModelRefs(params: {
   hits: CodexRouteHit[];
   agent: MutableRecord | undefined;
   path: string;
   currentRuntime?: string;
-  rewriteModelsMap?: boolean;
 }): void {
   if (!params.agent) {
     return;
@@ -433,13 +393,6 @@ function rewriteAgentModelRefs(params: {
     key: "model",
     path: `${params.path}.compaction.memoryFlush.model`,
   });
-  if (params.rewriteModelsMap) {
-    rewriteModelsMap({
-      hits: params.hits,
-      models: asMutableRecord(params.agent.models),
-      path: `${params.path}.models`,
-    });
-  }
 }
 
 function rewriteConfigModelRefs(params: { cfg: OpenClawConfig; env?: NodeJS.ProcessEnv }): {
@@ -454,7 +407,6 @@ function rewriteConfigModelRefs(params: { cfg: OpenClawConfig; env?: NodeJS.Proc
     agent: asMutableRecord(nextConfig.agents?.defaults),
     path: "agents.defaults",
     currentRuntime: resolveRuntime({ env: params.env, defaultsRuntime }),
-    rewriteModelsMap: true,
   });
   for (const [index, agent] of (nextConfig.agents?.list ?? []).entries()) {
     const id = typeof agent.id === "string" && agent.id.trim() ? agent.id.trim() : String(index);
@@ -538,14 +490,12 @@ export function collectCodexRouteWarnings(params: {
   }
   return [
     [
-      "- Legacy `openai-codex/*` model refs should be rewritten to `openai/*`.",
+      "- Generic `openai/*` model refs are paired with the Codex runtime.",
       ...hits.map(
         (hit) =>
-          `- ${hit.path}: ${hit.model} should become ${hit.canonicalModel}${
-            hit.runtime ? `; current runtime is "${hit.runtime}"` : ""
-          }.`,
+          `- ${hit.path}: ${hit.model} will use runtime "${hit.runtime}"; use ${hit.canonicalModel} to keep the Codex OAuth/provider route, or switch the runtime/provider intentionally.`,
       ),
-      "- Run `openclaw doctor --fix`: it rewrites configured model refs and stale sessions to `openai/*` without changing explicit runtime policy.",
+      "- Run `openclaw doctor --fix` to rewrite these risky config model refs to `openai-codex/*` without adding global runtime policy.",
     ].join("\n"),
   ];
 }
@@ -591,8 +541,9 @@ function rewriteSessionModelPair(params: {
   const provider = normalizeString(params.entry[params.providerKey]);
   const model =
     typeof params.entry[params.modelKey] === "string" ? params.entry[params.modelKey] : undefined;
-  if (provider === "openai-codex") {
-    params.entry[params.providerKey] = "openai";
+  const runtime = normalizeString(params.entry.agentRuntimeOverride ?? params.entry.agentHarnessId);
+  if (provider === "openai" && runtime === "codex") {
+    params.entry[params.providerKey] = "openai-codex";
     changed = true;
     if (model) {
       const modelId = toOpenAIModelId(model);
@@ -602,8 +553,8 @@ function rewriteSessionModelPair(params: {
     }
     return true;
   }
-  if (model && isOpenAICodexModelRef(model)) {
-    const canonicalModel = toCanonicalOpenAIModelRef(model);
+  if (model && isOpenAIModelRef(model) && runtime === "codex") {
+    const canonicalModel = toOpenAICodexModelRef(model);
     if (canonicalModel) {
       params.entry[params.modelKey] = canonicalModel;
       changed = true;
@@ -660,8 +611,7 @@ export function repairCodexSessionStoreRoutes(params: {
     });
     const changedModelRoute = changedRuntimeModelRoute || changedOverrideModelRoute;
     const changedFallbackNotice = clearStaleCodexFallbackNotice(entry);
-    const changedRuntimePins =
-      changedModelRoute || changedFallbackNotice ? clearStaleSessionRuntimePins(entry) : false;
+    const changedRuntimePins = changedFallbackNotice ? clearStaleSessionRuntimePins(entry) : false;
     if (!changedModelRoute && !changedFallbackNotice && !changedRuntimePins) {
       continue;
     }
@@ -680,12 +630,11 @@ function scanCodexSessionStoreRoutes(store: Record<string, SessionEntry>): strin
       return [];
     }
     const hasLegacyRoute =
-      normalizeString(entry.modelProvider) === "openai-codex" ||
-      normalizeString(entry.providerOverride) === "openai-codex" ||
-      isOpenAICodexModelRef(entry.model) ||
-      isOpenAICodexModelRef(entry.modelOverride) ||
-      isOpenAICodexModelRef(entry.fallbackNoticeSelectedModel) ||
-      isOpenAICodexModelRef(entry.fallbackNoticeActiveModel);
+      normalizeString(entry.agentRuntimeOverride ?? entry.agentHarnessId) === "codex" &&
+      (normalizeString(entry.modelProvider) === "openai" ||
+        normalizeString(entry.providerOverride) === "openai" ||
+        isOpenAIModelRef(entry.model) ||
+        isOpenAIModelRef(entry.modelOverride));
     return hasLegacyRoute ? [sessionKey] : [];
   });
 }
@@ -721,9 +670,9 @@ export async function maybeRepairCodexSessionRoutes(params: {
         stale.length > 0
           ? [
               [
-                "- Legacy `openai-codex/*` session route state detected.",
+                "- Generic `openai/*` session route state is paired with the Codex runtime.",
                 `- Affected sessions: ${stale.length}.`,
-                "- Run `openclaw doctor --fix` to rewrite stale session model/provider pins across all agent session stores.",
+                "- Run `openclaw doctor --fix` to rewrite stale session model/provider pins to `openai-codex/*` across all agent session stores.",
               ].join("\n"),
             ]
           : [],
@@ -758,7 +707,7 @@ export async function maybeRepairCodexSessionRoutes(params: {
         ? [
             `Repaired Codex session routes: moved ${repairedSessions} session${
               repairedSessions === 1 ? "" : "s"
-            } across ${repairedStores} store${repairedStores === 1 ? "" : "s"} to openai/* while preserving runtime policy.`,
+            } across ${repairedStores} store${repairedStores === 1 ? "" : "s"} to openai-codex/* while preserving runtime policy.`,
           ]
         : [],
   };
