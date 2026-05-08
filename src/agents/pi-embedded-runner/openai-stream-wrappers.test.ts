@@ -57,7 +57,7 @@ describe("createOpenAICompletionsToolsCompatWrapper", () => {
         id: "chat-only-model",
         baseUrl: "https://example.invalid/v1",
         compat: { supportsTools: false },
-      } as unknown as Model<"openai-completions">,
+      } as Parameters<typeof wrapped>[0],
       { messages: [] },
       {},
     );
