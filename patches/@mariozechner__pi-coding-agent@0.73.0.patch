@@ -28,7 +28,7 @@ index ba38d66822bb043e2ba911b296867fea3dec07c0..8e85c37441da06fa9bc6c1738c1c8efe
              this.flushed = true;
          }
          else {
-@@ -525,6 +537,50 @@ export class SessionManager {
+@@ -525,6 +537,74 @@ export class SessionManager {
              }
          }
      }
@@ -49,9 +49,33 @@ index ba38d66822bb043e2ba911b296867fea3dec07c0..8e85c37441da06fa9bc6c1738c1c8efe
 +        if (startIndex < 0)
 +            return;
 +        const retainedEntries = path.slice(startIndex);
-+        if (retainedEntries.length + 1 >= this.fileEntries.length)
++        const latestStateEntriesByKey = new Map();
++        for (const entry of path.slice(0, startIndex)) {
++            if (entry.type === "model_change" ||
++                entry.type === "thinking_level_change" ||
++                entry.type === "session_info") {
++                latestStateEntriesByKey.set(entry.type, entry);
++            }
++            else if (entry.type === "custom") {
++                latestStateEntriesByKey.set(`custom:${entry.customType}`, entry);
++            }
++        }
++        const retainedStateEntries = Array.from(latestStateEntriesByKey.values());
++        if (retainedEntries.length + retainedStateEntries.length + 1 >= this.fileEntries.length)
 +            return;
-+        const retainedIds = new Set(retainedEntries.map((e) => e.id));
++        let previousParentId = null;
++        const normalizedStateEntries = retainedStateEntries.map((entry) => {
++            const normalized = entry.parentId === previousParentId ? entry : { ...entry, parentId: previousParentId };
++            previousParentId = normalized.id;
++            return normalized;
++        });
++        const normalizedRetainedEntries = retainedEntries.map((entry, index) => {
++            if (index !== 0 || previousParentId === null || entry.parentId === previousParentId) {
++                return entry;
++            }
++            return { ...entry, parentId: previousParentId };
++        });
++        const retainedIds = new Set([...normalizedStateEntries, ...normalizedRetainedEntries].map((e) => e.id));
 +        const retainedLabels = new Map();
 +        const retainedLabelTimestamps = new Map();
 +        for (const id of retainedIds) {
@@ -64,7 +88,7 @@ index ba38d66822bb043e2ba911b296867fea3dec07c0..8e85c37441da06fa9bc6c1738c1c8efe
 +                }
 +            }
 +        }
-+        this.fileEntries = [header, ...retainedEntries];
++        this.fileEntries = [header, ...normalizedStateEntries, ...normalizedRetainedEntries];
 +        this._buildIndex();
 +        for (const [id, label] of retainedLabels) {
 +            if (!this.labelsById.has(id)) {
@@ -79,7 +103,7 @@ index ba38d66822bb043e2ba911b296867fea3dec07c0..8e85c37441da06fa9bc6c1738c1c8efe
      _rewriteFile() {
          if (!this.persist || !this.sessionFile)
              return;
-@@ -570,6 +626,7 @@ export class SessionManager {
+@@ -570,6 +650,7 @@ export class SessionManager {
          this.byId.set(entry.id, entry);
          this.leafId = entry.id;
          this._persist(entry);
