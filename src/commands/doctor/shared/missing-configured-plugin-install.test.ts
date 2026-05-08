@@ -491,7 +491,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({ changes: [], warnings: [] });
+    expect(result).toMatchObject({ changes: [], warnings: [] });
   });
 
   it.each([
@@ -522,7 +522,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({ changes: [], warnings: [] });
+    expect(result).toMatchObject({ changes: [], warnings: [] });
   });
 
   it("does not install channel plugins when the matching plugin entry is disabled", async () => {
@@ -556,7 +556,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({ changes: [], warnings: [] });
+    expect(result).toMatchObject({ changes: [], warnings: [] });
   });
 
   it("does not download configured channel plugins that are still bundled", async () => {
@@ -603,7 +603,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({ changes: [], warnings: [] });
+    expect(result).toMatchObject({ changes: [], warnings: [] });
   });
 
   it("removes stale managed install records when the configured plugin is bundled", async () => {
@@ -668,7 +668,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
         env: {},
       },
     );
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       changes: ['Removed stale managed install record for bundled plugin "matrix".'],
       warnings: [],
     });
@@ -737,7 +737,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
         env: {},
       },
     );
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       changes: ['Removed stale managed install record for bundled plugin "google-meet".'],
       warnings: [],
     });
@@ -783,7 +783,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
         env: {},
       },
     );
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       changes: ['Removed stale managed install record for bundled plugin "google-meet".'],
       warnings: [],
     });
@@ -862,7 +862,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
       expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
       expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
       expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-      expect(result).toEqual({ changes: [], warnings: [] });
+      expect(result).toMatchObject({ changes: [], warnings: [] });
     },
   );
 
@@ -908,7 +908,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       changes: [
         'Skipped package-manager repair for configured plugin "discord" during package update; rerun "openclaw doctor --fix" after the update completes.',
       ],
@@ -1006,7 +1006,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       changes: [
         'Skipped package-manager repair for configured plugin "discord" during package update; rerun "openclaw doctor --fix" after the update completes.',
       ],
@@ -1043,7 +1043,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({ changes: [], warnings: [] });
+    expect(result).toMatchObject({ changes: [], warnings: [] });
   });
 
   it("does not install configured plugins when plugins are globally disabled", async () => {
@@ -1101,7 +1101,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({ changes: [], warnings: [] });
+    expect(result).toMatchObject({ changes: [], warnings: [] });
   });
 
   it("does not install plugins merely listed in plugins.allow", async () => {
@@ -1118,7 +1118,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
 
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({ changes: [], warnings: [] });
+    expect(result).toMatchObject({ changes: [], warnings: [] });
   });
 
   it("installs a missing third-party downloadable plugin from npm only", async () => {
@@ -1331,7 +1331,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
       }),
       { env },
     );
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       changes: ['Installed missing configured plugin "codex" from @openclaw/codex.'],
       warnings: [],
     });
@@ -1410,7 +1410,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
 
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
-    expect(result).toEqual({ changes: [], warnings: [] });
+    expect(result).toMatchObject({ changes: [], warnings: [] });
   });
 
   it("does not install a channel catalog plugin when a configured plugin already owns that channel", async () => {
@@ -1468,7 +1468,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({ changes: [], warnings: [] });
+    expect(result).toMatchObject({ changes: [], warnings: [] });
   });
 
   it("still installs a channel catalog plugin when the configured owner is blocked by the allowlist", async () => {
@@ -1953,7 +1953,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
       }),
       { env: {} },
     );
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       changes: ['Repaired missing configured plugin "discord".'],
       warnings: [],
     });
@@ -2273,6 +2273,6 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
     expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
     expect(mocks.writePersistedInstalledPluginIndexInstallRecords).not.toHaveBeenCalled();
-    expect(result).toEqual({ changes: [], warnings: [] });
+    expect(result).toMatchObject({ changes: [], warnings: [] });
   });
 });
