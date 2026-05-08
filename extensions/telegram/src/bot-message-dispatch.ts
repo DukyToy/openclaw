@@ -1033,14 +1033,6 @@ export const dispatchTelegramMessage = async ({
                       hadErrorReplyFailureOrSkip = true;
                     }
 
-                    // Track media URLs from block replies so final replies
-                    // can skip duplicates (non-streaming MEDIA: dedup).
-                    if (info.kind === "block" && payload.mediaUrls?.length) {
-                      for (const url of payload.mediaUrls) {
-                        sentBlockMediaUrls.add(url);
-                      }
-                    }
-
                     // Filter out media already sent via block reply.
                     const deduped =
                       info.kind === "final"
@@ -1137,7 +1129,18 @@ export const dispatchTelegramMessage = async ({
                         reasoningStepState.resetForNextStep();
                       }
                     }
+                    // Track block media only after successful delivery so
+                    // failed block sends do not prevent final fallback media.
+                    const trackBlockMedia = () => {
+                      if (info.kind === "block" && payload.mediaUrls?.length) {
+                        for (const url of payload.mediaUrls) {
+                          sentBlockMediaUrls.add(url);
+                        }
+                      }
+                    };
+
                     if (segments.length > 0) {
+                      trackBlockMedia();
                       return;
                     }
                     if (split.suppressedReasoningOnly) {
@@ -1153,6 +1156,7 @@ export const dispatchTelegramMessage = async ({
                       if (info.kind === "final") {
                         await flushBufferedFinalAnswer();
                       }
+                      trackBlockMedia();
                       return;
                     }
 
@@ -1172,6 +1176,7 @@ export const dispatchTelegramMessage = async ({
                     if (info.kind === "final") {
                       await flushBufferedFinalAnswer();
                     }
+                    trackBlockMedia();
                   },
                   onSkip: (payload, info) => {
                     if (payload.isError === true) {

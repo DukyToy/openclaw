@@ -1585,4 +1585,81 @@ describe("dispatchTelegramMessage draft streaming", () => {
     expect(generateTopicLabel).not.toHaveBeenCalled();
     expect(bot.api.editForumTopic).not.toHaveBeenCalled();
   });
+
+  describe("non-streaming media dedup", () => {
+    it("deduplicates block-sent media from final reply", async () => {
+      sendMessageTelegram.mockResolvedValue({ message_id: 100 });
+      deliverInboundReplyWithMessageSendContext.mockResolvedValue({
+        status: "handled_visible",
+        delivery: { messageIds: ["101"], visibleReplySent: true },
+      });
+      dispatchReplyWithBufferedBlockDispatcher.mockImplementation(async ({ dispatcherOptions }) => {
+        // Block delivers media successfully
+        await dispatcherOptions.deliver(
+          { text: "Here is the image", mediaUrls: ["/tmp/cat.jpg"] },
+          { kind: "block" },
+        );
+        // Final reply has same media — should be deduped
+        await dispatcherOptions.deliver(
+          { text: "Here is the image", mediaUrls: ["/tmp/cat.jpg"] },
+          { kind: "final" },
+        );
+        return { queuedFinal: true };
+      });
+
+      await dispatchWithContext({
+        context: createContext(),
+        streamMode: "off",
+        telegramDeps: telegramDepsForTest,
+      });
+
+      // Final delivery should have empty mediaUrls (deduped)
+      const finalCall = deliverInboundReplyWithMessageSendContext.mock.calls.find(
+        (c: unknown[]) => (c[0] as { info: { kind: string } }).info.kind === "final",
+      );
+      expect(finalCall).toBeDefined();
+      expect((finalCall![0] as { payload: { mediaUrls: string[] } }).payload.mediaUrls).toEqual([]);
+    });
+
+    it("preserves final media when block delivery fails", async () => {
+      deliverReplies.mockRejectedValueOnce(new Error("Telegram API error"));
+      deliverReplies.mockResolvedValue({ delivered: true });
+      deliverInboundReplyWithMessageSendContext.mockResolvedValue({
+        status: "handled_visible",
+        delivery: { messageIds: ["101"], visibleReplySent: true },
+      });
+      dispatchReplyWithBufferedBlockDispatcher.mockImplementation(async ({ dispatcherOptions }) => {
+        // Block delivery will throw (deliverReplies rejects)
+        try {
+          await dispatcherOptions.deliver(
+            { text: "Here is the image", mediaUrls: ["/tmp/cat.jpg"] },
+            { kind: "block" },
+          );
+        } catch {
+          // Block send failed — simulates dispatcher .catch() behavior
+        }
+        // Final reply has same media — should NOT be deduped since block failed
+        await dispatcherOptions.deliver(
+          { text: "Here is the image", mediaUrls: ["/tmp/cat.jpg"] },
+          { kind: "final" },
+        );
+        return { queuedFinal: true };
+      });
+
+      await dispatchWithContext({
+        context: createContext(),
+        streamMode: "off",
+        telegramDeps: telegramDepsForTest,
+      });
+
+      // Final delivery should still have media since block failed
+      const finalCall = deliverInboundReplyWithMessageSendContext.mock.calls.find(
+        (c: unknown[]) => (c[0] as { info: { kind: string } }).info.kind === "final",
+      );
+      expect(finalCall).toBeDefined();
+      expect((finalCall![0] as { payload: { mediaUrls: string[] } }).payload.mediaUrls).toEqual([
+        "/tmp/cat.jpg",
+      ]);
+    });
+  });
 });
