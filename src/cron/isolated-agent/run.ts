@@ -8,7 +8,11 @@ import type { ThinkLevel } from "../../auto-reply/thinking.js";
 import type { CliDeps } from "../../cli/outbound-send-deps.js";
 import type { AgentDefaultsConfig } from "../../config/types.agent-defaults.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { logMessageProcessed, logMessageQueued } from "../../logging/diagnostic.js";
+import {
+  logMessageProcessed,
+  logMessageQueued,
+  logSessionStateChange,
+} from "../../logging/diagnostic.js";
 import { stringifyRouteThreadId } from "../../plugin-sdk/channel-route.js";
 import { createLazyImportLoader } from "../../shared/lazy-promise.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
@@ -1089,16 +1093,16 @@ export async function runCronIsolatedAgentTurn(params: {
     });
 
   const turnStartedAtMs = Date.now();
-  const taskLabel =
-    params.job.payload.kind === "agentTurn"
-      ? params.job.name?.trim() || params.job.id
-      : params.job.id;
   logMessageQueued({
     sessionId: prepared.context.runSessionId,
     sessionKey: prepared.context.runSessionKey,
     channel: "cron",
     source: "cron-isolated",
-    taskLabel,
+  });
+  logSessionStateChange({
+    sessionId: prepared.context.runSessionId,
+    sessionKey: prepared.context.runSessionKey,
+    state: "processing",
   });
 
   let outcome: "completed" | "error" = "completed";
@@ -1166,6 +1170,11 @@ export async function runCronIsolatedAgentTurn(params: {
       diagnostics: createCronRunDiagnosticsFromError("agent-run", err),
     });
   } finally {
+    logSessionStateChange({
+      sessionId: prepared.context.runSessionId,
+      sessionKey: prepared.context.runSessionKey,
+      state: "idle",
+    });
     logMessageProcessed({
       channel: "cron",
       sessionId: prepared.context.runSessionId,
