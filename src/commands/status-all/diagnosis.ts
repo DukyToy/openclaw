@@ -318,7 +318,8 @@ export async function appendStatusAllDiagnosis(params: {
       const turnsCreated = countDeliveryEvent(params.deliveryDiagnostics, "session.turn.created");
       const processed = countDeliveryEvent(params.deliveryDiagnostics, "message.processed");
       const hasReceivedWithoutDispatch = received > 0 && dispatchStarted === 0 && processed === 0;
-      const hasDispatchWithoutTurn = dispatchStarted > 0 && turnsCreated === 0;
+      const hasDispatchWithoutTurn =
+        dispatchStarted > 0 && turnsCreated === 0 && processed < dispatchStarted;
       const dispatchGap = dispatchStarted - dispatchCompleted;
       const hasDispatchGap = dispatchGap >= 2;
       const latestAgeMs = latestDeliveryEventAgeMs(params.deliveryDiagnostics);
