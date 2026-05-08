@@ -1,49 +1,20 @@
 import { normalizeChatType } from "../../channels/chat-type.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { SessionSendPolicyDecision } from "../../sessions/send-policy.js";
-import { isCommandMessage } from "../commands-registry.js";
 import type { SourceReplyDeliveryMode } from "../get-reply-options.types.js";
 
 export type SourceReplyDeliveryModeContext = {
   ChatType?: string;
-  CommandSource?: "text" | "native";
-  BodyForCommands?: string;
+  CommandAuthorized?: boolean;
   CommandBody?: string;
-  RawBody?: string;
-  Body?: string;
+  CommandSource?: "text" | "native";
 };
 
-/**
- * True when the inbound turn is a command invocation whose canned reply
- * should bypass `messages.visibleReplies = "message_tool"` suppression.
- *
- * Two cases:
- * - `CommandSource === "native"` — slash-menu protocol invocation (Slack,
- *   Mattermost). The protocol surface guarantees this is a command.
- * - `CommandSource === "text"` AND the message body starts with `/` — Matrix
- *   and Tlon set `CommandSource: "text"` for every inbound message, so this
- *   prong additionally requires a slash-command body to avoid widening the
- *   bypass to normal user messages on those channels.
- *
- * Body precedence matches the canonical command-parsing field documented in
- * `src/auto-reply/templating.ts`: `BodyForCommands` is the clean
- * command-parsing text and overrides `CommandBody` / `RawBody` / `Body` when
- * set. Aligns with the 4-field idiom already used in `get-reply.ts`,
- * `session.ts`, and `get-reply-fast-path.ts` so a turn whose `BodyForCommands`
- * was sanitized post-finalization (`inbound-context.ts`) or rewritten on
- * session reset (`session-reset-model.ts`) is still detected as a command
- * source turn.
- */
-export function isCommandSourceTurn(ctx: SourceReplyDeliveryModeContext): boolean {
+export function isExplicitSourceReplyCommand(ctx: SourceReplyDeliveryModeContext): boolean {
   if (ctx.CommandSource === "native") {
     return true;
   }
-  if (ctx.CommandSource === "text") {
-    return isCommandMessage(
-      ctx.BodyForCommands ?? ctx.CommandBody ?? ctx.RawBody ?? ctx.Body ?? "",
-    );
-  }
-  return false;
+  return ctx.CommandSource === "text" && ctx.CommandAuthorized === true;
 }
 
 export function resolveSourceReplyDeliveryMode(params: {
@@ -58,7 +29,7 @@ export function resolveSourceReplyDeliveryMode(params: {
       ? "automatic"
       : params.requested;
   }
-  if (isCommandSourceTurn(params.ctx)) {
+  if (isExplicitSourceReplyCommand(params.ctx)) {
     return "automatic";
   }
   const chatType = normalizeChatType(params.ctx.ChatType);

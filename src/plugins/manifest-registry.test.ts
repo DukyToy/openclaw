@@ -119,7 +119,9 @@ function expectRegistryDiagnosticContains(
   registry: ReturnType<typeof loadPluginManifestRegistry>,
   fragment: string,
 ) {
-  expect(registry.diagnostics.some((diag) => diag.message.includes(fragment))).toBe(true);
+  expect(registry.diagnostics.map((diag) => diag.message)).toEqual(
+    expect.arrayContaining([expect.stringContaining(fragment)]),
+  );
 }
 
 function prepareLinkedManifestFixture(params: { id: string; mode: "symlink" | "hardlink" }): {
@@ -283,8 +285,10 @@ function expectPluginRoot(
   pluginId: string,
 ) {
   const plugin = registry.plugins.find((entry) => entry.id === pluginId);
-  expect(plugin).toBeDefined();
-  return plugin?.rootDir ?? "";
+  if (!plugin) {
+    throw new Error(`expected plugin ${pluginId} in manifest registry`);
+  }
+  return plugin.rootDir;
 }
 
 function expectCachedPluginRoot(params: {
@@ -451,21 +455,17 @@ describe("loadPluginManifestRegistry", () => {
       config: { plugins: { entries: { "external-chat": { enabled: false } } } },
       candidates: [candidate],
     });
-    expect(
-      disabledRegistry.diagnostics.some((diagnostic) =>
-        diagnostic.message.includes("without channelConfigs metadata"),
-      ),
-    ).toBe(false);
+    expect(disabledRegistry.diagnostics.map((diagnostic) => diagnostic.message)).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("without channelConfigs metadata")]),
+    );
 
     const allowlistRegistry = loadPluginManifestRegistry({
       config: { plugins: { allow: ["other-plugin"] } },
       candidates: [candidate],
     });
-    expect(
-      allowlistRegistry.diagnostics.some((diagnostic) =>
-        diagnostic.message.includes("without channelConfigs metadata"),
-      ),
-    ).toBe(false);
+    expect(allowlistRegistry.diagnostics.map((diagnostic) => diagnostic.message)).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("without channelConfigs metadata")]),
+    );
   });
 
   it("suppresses duplicate warnings for explicit installed globals overriding bundled plugins", () => {
@@ -532,6 +532,89 @@ describe("loadPluginManifestRegistry", () => {
     expect(countDuplicateWarnings(registry)).toBe(0);
     expect(registry.plugins).toHaveLength(1);
     expect(registry.plugins[0]?.origin).toBe("global");
+  });
+
+  it("marks official installed npm globals as trusted official installs", () => {
+    const dir = makeTempDir();
+    writeManifest(dir, { id: "diagnostics-prometheus", configSchema: { type: "object" } });
+
+    const registry = loadPluginManifestRegistry({
+      installRecords: {
+        "diagnostics-prometheus": {
+          source: "npm",
+          installPath: dir,
+          resolvedName: "@openclaw/diagnostics-prometheus",
+          resolvedVersion: "2026.5.3",
+        },
+      },
+      candidates: [
+        createPluginCandidate({
+          idHint: "diagnostics-prometheus",
+          rootDir: dir,
+          packageName: "@openclaw/diagnostics-prometheus",
+          origin: "global",
+        }),
+      ],
+    });
+
+    expect(registry.plugins[0]?.trustedOfficialInstall).toBe(true);
+  });
+
+  it("preserves trusted official installs when a config path selects the installed package", () => {
+    const dir = makeTempDir();
+    writeManifest(dir, { id: "diagnostics-prometheus", configSchema: { type: "object" } });
+
+    const registry = loadPluginManifestRegistry({
+      installRecords: {
+        "diagnostics-prometheus": {
+          source: "npm",
+          installPath: dir,
+          resolvedName: "@openclaw/diagnostics-prometheus",
+          resolvedVersion: "2026.5.3",
+        },
+      },
+      candidates: [
+        createPluginCandidate({
+          idHint: "diagnostics-prometheus",
+          rootDir: dir,
+          packageName: "@openclaw/diagnostics-prometheus",
+          origin: "global",
+        }),
+        createPluginCandidate({
+          idHint: "diagnostics-prometheus",
+          rootDir: dir,
+          packageName: "@openclaw/diagnostics-prometheus",
+          origin: "config",
+        }),
+      ],
+    });
+
+    expect(registry.plugins).toHaveLength(1);
+    expect(registry.plugins[0]).toEqual(
+      expect.objectContaining({
+        origin: "config",
+        trustedOfficialInstall: true,
+      }),
+    );
+  });
+
+  it("does not trust unrecorded globals that spoof official ids", () => {
+    const dir = makeTempDir();
+    writeManifest(dir, { id: "diagnostics-prometheus", configSchema: { type: "object" } });
+
+    const registry = loadPluginManifestRegistry({
+      installRecords: {},
+      candidates: [
+        createPluginCandidate({
+          idHint: "diagnostics-prometheus",
+          rootDir: dir,
+          packageName: "@openclaw/diagnostics-prometheus",
+          origin: "global",
+        }),
+      ],
+    });
+
+    expect(registry.plugins[0]?.trustedOfficialInstall).toBeUndefined();
   });
 
   it("preserves provider auth env metadata from plugin manifests", () => {
@@ -1129,11 +1212,9 @@ describe("loadPluginManifestRegistry", () => {
       type: "object",
       additionalProperties: false,
     });
-    expect(
-      registry.diagnostics.some((diagnostic) =>
-        diagnostic.message.includes("without channelConfigs metadata"),
-      ),
-    ).toBe(false);
+    expect(registry.diagnostics.map((diagnostic) => diagnostic.message)).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("without channelConfigs metadata")]),
+    );
   });
 
   it("hydrates supplemental official external catalog contracts for lagging npm manifests", () => {
@@ -1162,11 +1243,9 @@ describe("loadPluginManifestRegistry", () => {
         }),
       }),
     );
-    expect(
-      registry.diagnostics.some((diagnostic) =>
-        diagnostic.message.includes("without channelConfigs metadata"),
-      ),
-    ).toBe(false);
+    expect(registry.diagnostics.map((diagnostic) => diagnostic.message)).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("without channelConfigs metadata")]),
+    );
   });
 
   it("fills missing official external catalog descriptors for partial npm channel configs", () => {
@@ -1252,12 +1331,14 @@ describe("loadPluginManifestRegistry", () => {
     });
     const channelConfigs = registry.plugins[0]?.channelConfigs;
 
-    expect(channelConfigs).toBeDefined();
+    if (!channelConfigs) {
+      throw new Error("expected external chat manifest channel config map");
+    }
     expect(Object.getPrototypeOf(channelConfigs)).toBe(null);
     expect(Object.prototype.hasOwnProperty.call(channelConfigs, "__proto__")).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(channelConfigs, "constructor")).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(channelConfigs, "prototype")).toBe(false);
-    expect(channelConfigs?.["safe-chat"]?.schema).toMatchObject({
+    expect(channelConfigs["safe-chat"]?.schema).toMatchObject({
       type: "object",
       additionalProperties: false,
     });
@@ -1799,7 +1880,7 @@ describe("loadPluginManifestRegistry", () => {
     expect(registry.plugins).toEqual([]);
     expectRegistryDiagnosticContains(registry, expectedMessage);
     if (expectWarn) {
-      expect(registry.diagnostics.some((diag) => diag.level === "warn")).toBe(true);
+      expect(registry.diagnostics.map((diag) => diag.level)).toContain("warn");
     }
   });
 
@@ -1831,11 +1912,9 @@ describe("loadPluginManifestRegistry", () => {
     });
 
     expect(registry.plugins.map((plugin) => plugin.id)).toEqual(["codex"]);
-    expect(
-      registry.diagnostics.some((diag) =>
-        diag.message.includes("openclaw.install.minHostVersion must use"),
-      ),
-    ).toBe(false);
+    expect(registry.diagnostics.map((diag) => diag.message)).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("openclaw.install.minHostVersion must use")]),
+    );
   });
 
   it("does not runtime-gate bundled source plugins by install minHostVersion", () => {
@@ -1860,9 +1939,9 @@ describe("loadPluginManifestRegistry", () => {
       env: { OPENCLAW_VERSION: "2026.4.30" } as NodeJS.ProcessEnv,
     });
 
-    expect(registry.plugins.some((plugin) => plugin.id === "codex")).toBe(true);
-    expect(registry.diagnostics.some((diag) => diag.message.includes("requires OpenClaw"))).toBe(
-      false,
+    expect(registry.plugins.map((plugin) => plugin.id)).toContain("codex");
+    expect(registry.diagnostics.map((diag) => diag.message)).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("requires OpenClaw")]),
     );
   });
 
@@ -2162,7 +2241,7 @@ describe("loadPluginManifestRegistry", () => {
       rootDir: fixture.rootDir,
       origin: "bundled",
     });
-    expect(registry.plugins.some((entry) => entry.id === "bundled-hardlink")).toBe(true);
+    expect(registry.plugins.map((entry) => entry.id)).toContain("bundled-hardlink");
     expect(hasUnsafeManifestDiagnostic(registry)).toBe(false);
   });
 
@@ -2249,12 +2328,12 @@ describe("loadPluginManifestRegistry", () => {
     });
 
     expect(olderHost.plugins).toEqual([]);
-    expect(
-      olderHost.diagnostics.some((diag) => diag.message.includes("this host is 2026.3.21")),
-    ).toBe(true);
-    expect(newerHost.plugins.some((plugin) => plugin.id === "synology-chat")).toBe(true);
-    expect(
-      newerHost.diagnostics.some((diag) => diag.message.includes("this host is 2026.3.21")),
-    ).toBe(false);
+    expect(olderHost.diagnostics.map((diag) => diag.message)).toEqual(
+      expect.arrayContaining([expect.stringContaining("this host is 2026.3.21")]),
+    );
+    expect(newerHost.plugins.map((plugin) => plugin.id)).toContain("synology-chat");
+    expect(newerHost.diagnostics.map((diag) => diag.message)).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("this host is 2026.3.21")]),
+    );
   });
 });
