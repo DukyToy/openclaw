@@ -36,11 +36,15 @@ function createTrustedBundledFixtureRoot(prefix: string): string {
   return rootDir;
 }
 
-function writePluginPackageJson(pluginDir: string, name = "demo"): void {
+function writePluginPackageJson(
+  pluginDir: string,
+  name = "demo",
+  type: "commonjs" | "module" = "module",
+): void {
   writeJsonFile(path.join(pluginDir, "package.json"), {
     name: `@openclaw/plugin-${name}`,
     version: "0.0.0",
-    type: "module",
+    type,
   });
 }
 
@@ -66,7 +70,7 @@ function createThrowingPluginDir(prefix: string): string {
   const rootDir = createTrustedBundledFixtureRoot(prefix);
   const pluginDir = path.join(rootDir, "bad");
   fs.mkdirSync(pluginDir, { recursive: true });
-  writePluginPackageJson(pluginDir, "bad");
+  writePluginPackageJson(pluginDir, "bad", "commonjs");
   fs.writeFileSync(
     path.join(pluginDir, "api.js"),
     `throw new Error("plugin load failure");\n`,
@@ -285,7 +289,7 @@ describe("plugin-sdk facade runtime", () => {
 
     expect(access.allowed).toBe(false);
     expect(access.pluginId).toBe("discord");
-    expect(access.reason).toBeTruthy();
+    expect(access.reason).toMatch(/disabled|not enabled|not active/i);
     expect(() =>
       throwForBundledPluginPublicSurfaceAccess({
         access,

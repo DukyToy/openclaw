@@ -7,7 +7,7 @@ function expectSchemaIssue(
 ) {
   expect(result.success).toBe(false);
   if (!result.success) {
-    expect(result.error.issues.some((issue) => issue.path.join(".") === issuePath)).toBe(true);
+    expect(result.error.issues.map((issue) => issue.path.join("."))).toContain(issuePath);
   }
 }
 
@@ -204,6 +204,20 @@ describe("FeishuConfigSchema optimization flags", () => {
     const result = FeishuConfigSchema.parse({});
     expect(result.typingIndicator).toBe(true);
     expect(result.resolveSenderNames).toBe(true);
+  });
+
+  it("accepts top-level and account-level block streaming", () => {
+    const result = FeishuConfigSchema.parse({
+      blockStreaming: true,
+      accounts: {
+        main: {
+          blockStreaming: false,
+        },
+      },
+    });
+
+    expect(result.blockStreaming).toBe(true);
+    expect(result.accounts?.main?.blockStreaming).toBe(false);
   });
 
   it("accepts account-level optimization flags", () => {

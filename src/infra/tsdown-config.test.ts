@@ -67,16 +67,23 @@ function unifiedDistGraph(): TsdownConfigEntry | undefined {
   );
 }
 
+function requireUnifiedDistGraph(): TsdownConfigEntry {
+  const distGraph = unifiedDistGraph();
+  if (!distGraph) {
+    throw new Error("expected unified dist graph");
+  }
+  return distGraph;
+}
+
 function readGatewayRunLoopSource(): string {
   return readFileSync(new URL("../cli/gateway-cli/run-loop.ts", import.meta.url), "utf8");
 }
 
 describe("tsdown config", () => {
   it("keeps core, plugin runtime, plugin-sdk, bundled root plugins, and bundled hooks in one dist graph", () => {
-    const distGraph = unifiedDistGraph();
+    const distGraph = requireUnifiedDistGraph();
 
-    expect(distGraph).toBeDefined();
-    expect(entryKeys(distGraph as TsdownConfigEntry)).toEqual(
+    expect(entryKeys(distGraph)).toEqual(
       expect.arrayContaining([
         "agents/auth-profiles.runtime",
         "agents/model-catalog.runtime",
@@ -90,6 +97,7 @@ describe("tsdown config", () => {
         "media-understanding/apply.runtime",
         "index",
         "commands/status.summary.runtime",
+        "provider-dispatcher.runtime",
         "plugins/provider-discovery.runtime",
         "plugins/provider-runtime.runtime",
         "plugins/runtime/index",
@@ -102,11 +110,21 @@ describe("tsdown config", () => {
   });
 
   it("keeps gateway lifecycle lazy runtime behind one stable dist entry", () => {
-    const distGraph = unifiedDistGraph();
+    const distGraph = requireUnifiedDistGraph();
 
-    expect(entrySources(distGraph as TsdownConfigEntry)).toEqual(
+    expect(entrySources(distGraph)).toEqual(
       expect.objectContaining({
         "cli/gateway-lifecycle.runtime": "src/cli/gateway-cli/lifecycle.runtime.ts",
+      }),
+    );
+  });
+
+  it("keeps reply dispatcher lazy runtime behind one root stable dist entry", () => {
+    const distGraph = requireUnifiedDistGraph();
+
+    expect(entrySources(distGraph)).toEqual(
+      expect.objectContaining({
+        "provider-dispatcher.runtime": "src/auto-reply/reply/provider-dispatcher.runtime.ts",
       }),
     );
   });
@@ -147,17 +165,25 @@ describe("tsdown config", () => {
 
     if (typeof neverBundle === "function") {
       expect(neverBundle("@lancedb/lancedb")).toBe(true);
+      expect(neverBundle("@larksuiteoapi/node-sdk")).toBe(true);
       expect(neverBundle("@matrix-org/matrix-sdk-crypto-nodejs")).toBe(true);
       expect(neverBundle("matrix-js-sdk/lib/client.js")).toBe(true);
       expect(neverBundle("qrcode-terminal/lib/main.js")).toBe(true);
       expect(neverBundle("not-a-runtime-dependency")).toBe(false);
     } else {
       expect(neverBundle).toEqual(
-        expect.arrayContaining(["@lancedb/lancedb", "matrix-js-sdk", "qrcode-terminal"]),
+        expect.arrayContaining([
+          "@lancedb/lancedb",
+          "@larksuiteoapi/node-sdk",
+          "matrix-js-sdk",
+          "qrcode-terminal",
+        ]),
       );
     }
-    expect(typeof external).toBe("function");
-    const externalize = external as TsdownExternalFunction;
+    if (typeof external !== "function") {
+      throw new Error("expected unified graph external predicate");
+    }
+    const externalize = external;
     expect(externalize("qrcode-terminal/lib/main.js", undefined, false)).toBe(true);
   });
 
