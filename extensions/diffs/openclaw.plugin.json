@@ -1,7 +1,7 @@
 {
   "id": "diffs",
   "activation": {
-    "onStartup": false
+    "onStartup": true
   },
   "name": "Diffs",
   "description": "Read-only diff viewer and file renderer for agents.",
