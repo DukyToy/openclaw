@@ -163,6 +163,31 @@ describe("status-all diagnosis port checks", () => {
     expect(output).toContain("latest delivery event:");
   });
 
+  it("keeps handled terminal delivery paths healthy without dispatch starts", async () => {
+    const params = createBaseParams([]);
+    params.gatewayReachable = true;
+    params.deliveryDiagnostics = {
+      summary: {
+        byType: {
+          "message.received": 1,
+          "message.dispatch.started": 0,
+          "message.dispatch.completed": 0,
+          "session.turn.created": 0,
+          "message.processed": 1,
+        },
+      },
+      events: [{ type: "message.processed", ts: Date.now() - 30_000 }],
+    };
+
+    await appendStatusAllDiagnosis(params);
+
+    const output = params.lines.join("\n");
+    expect(output).toContain(
+      "✓ Inbound delivery telemetry: received 1 · dispatch 0/0 · turns 0 · processed 1",
+    );
+    expect(output).not.toContain("Messages were received, but no gateway dispatch started");
+  });
+
   it("warns when received messages never reach agent turn creation", async () => {
     const params = createBaseParams([]);
     params.gatewayReachable = true;
