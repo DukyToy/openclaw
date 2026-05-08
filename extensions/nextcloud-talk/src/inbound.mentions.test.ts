@@ -254,4 +254,14 @@ describe("resolveExplicitNextcloudTalkMention", () => {
     });
     expect(result).toBe(false);
   });
+
+  it("does not match via mention display name even when it matches account id", () => {
+    // entry.name is display text from the structured payload, not a stable
+    // identity — a collision with the bot account id must not fire.
+    const result = resolveExplicitNextcloudTalkMention({
+      mentionEntries: [{ key: "m0", type: "user", name: "agent" }],
+      account: makeAccount({ accountId: "agent" }),
+    });
+    expect(result).toBe(false);
+  });
 });

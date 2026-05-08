@@ -103,18 +103,22 @@ export function resolveExplicitNextcloudTalkMention(params: {
   const configuredApiUser = params.account.config.apiUser?.trim().toLowerCase();
   const accountId = params.account.accountId.trim().toLowerCase();
   const expectedIds = new Set<string>();
-  if (accountId) expectedIds.add(accountId);
+  if (accountId) {
+    expectedIds.add(accountId);
+  }
   if (configuredApiUser) {
     expectedIds.add(configuredApiUser);
     const apiLocalPart = configuredApiUser.split("@")[0]?.trim();
-    if (apiLocalPart) expectedIds.add(apiLocalPart.toLowerCase());
+    if (apiLocalPart) {
+      expectedIds.add(apiLocalPart.toLowerCase());
+    }
   }
 
   return params.mentionEntries.some((entry) => {
     if ((entry.type ?? "").toLowerCase() !== "user") {
       return false;
     }
-    const candidates = [entry.id, entry.mentionId, entry.name]
+    const candidates = [entry.id, entry.mentionId]
       .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
       .map((value) => value.trim().toLowerCase());
     return candidates.some((candidate) => expectedIds.has(candidate));
