@@ -439,6 +439,31 @@ describe("redactSecrets", () => {
     expect(serialized).not.toContain("qrst-uvwx-yzab-cdef");
     expect(serialized).toContain("main-test-case-name");
   });
+
+  it("preserves benign bare access and refresh fields", () => {
+    const output = redactSecrets({
+      permissions: {
+        access: "read",
+        refresh: "monthly",
+      },
+      oauth: {
+        access: "ya29.fake-access-token-with-enough-length",
+        refresh: "1//0fake-refresh-token-with-enough-length",
+        accessToken: "opaque-access-token-value",
+        refreshToken: "opaque-refresh-token-value",
+      },
+    });
+
+    expect(output.permissions).toEqual({
+      access: "read",
+      refresh: "monthly",
+    });
+    const serialized = JSON.stringify(output);
+    expect(serialized).not.toContain("ya29.fake-access-token");
+    expect(serialized).not.toContain("1//0fake-refresh-token");
+    expect(serialized).not.toContain("opaque-access-token-value");
+    expect(serialized).not.toContain("opaque-refresh-token-value");
+  });
 });
 
 describe("redactSensitiveLines", () => {
