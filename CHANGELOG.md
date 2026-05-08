@@ -183,6 +183,7 @@ Docs: https://docs.openclaw.ai
 
 ### Fixes
 
+- Agents/cron: honor a cron payload's explicit `timeoutSeconds` for the LLM idle watchdog when its value happens to numerically equal `agents.defaults.timeoutSeconds`. Previously the embedded run attempt detected "explicit per-run override" via `timeoutMs !== resolveAgentTimeoutMs({cfg})`, which evaluates to `false` when the two are equal, stripping the per-run signal and forcing the implicit 120s cap on the streaming idle watchdog — so a cron with `timeoutSeconds: 300` and `agents.defaults.timeoutSeconds: 300` would die at 120s on a stalled streaming response instead of the intended 300s. The cron entry point now forwards a separate `runTimeoutOverrideMs` field that preserves the explicit-vs-default distinction.
 - Agents/compaction: keep the recent tail after manual `/compact` when Pi returns an empty or no-op compaction summary, preventing blank checkpoints from replacing the live context.
 - fix(discord): gate user allowlist name resolution [AI]. (#79002) Thanks @pgondhi987.
 - fix(msteams): gate startup user allowlist resolution [AI]. (#79003) Thanks @pgondhi987.
