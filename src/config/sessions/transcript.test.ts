@@ -431,7 +431,11 @@ describe("appendAssistantMessageToSessionTranscript", () => {
         content: [
           {
             type: "text",
-            text: "tokens ya29.fake-access-token-with-enough-length abcd-efgh-ijkl-mnop",
+            text: "standalone app password abcd-efgh-ijkl-mnop",
+          },
+          {
+            type: "text",
+            text: "tokens ya29.fake-access-token-with-enough-length",
           },
         ],
         toolInput: {

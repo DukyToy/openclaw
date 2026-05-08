@@ -201,15 +201,13 @@ describe("config io audit helpers", () => {
     const record = finalizeConfigWriteAuditRecord({
       base: {
         ...createAuditRecordBase(path.join(home, ".openclaw", "openclaw.json")),
-        suspicious: ["provider returned ya29.fake-access-token-with-enough-length"],
+        suspicious: [
+          "provider returned ya29.fake-access-token-with-enough-length",
+          "plugin returned AIzaSyD-very-real-looking-google-api-key-123",
+        ],
       },
       result: "failed",
-      err: Object.assign(
-        new Error(
-          "payload contained AIzaSyD-very-real-looking-google-api-key-123 and abcd-efgh-ijkl-mnop",
-        ),
-        { code: "EFAIL" },
-      ),
+      err: Object.assign(new Error("payload contained abcd-efgh-ijkl-mnop"), { code: "EFAIL" }),
     });
 
     await appendConfigAuditRecord({

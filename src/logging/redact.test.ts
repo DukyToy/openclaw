@@ -422,6 +422,10 @@ describe("redactSecrets", () => {
         {
           text: "jwt eyJheaderabcd.eyJpayloadabcd.signatureabcd123456 and main-test-case-name",
         },
+        {
+          text: "standalone app password abcd-efgh-ijkl-mnop",
+          errorMessage: "failed with app password qrst-uvwx-yzab-cdef",
+        },
       ],
     };
 
@@ -432,6 +436,7 @@ describe("redactSecrets", () => {
     expect(serialized).not.toContain("1//0fake-refresh-token");
     expect(serialized).not.toContain("eyJheaderabcd.eyJpayloadabcd.signatureabcd123456");
     expect(serialized).not.toContain("abcd-efgh-ijkl-mnop");
+    expect(serialized).not.toContain("qrst-uvwx-yzab-cdef");
     expect(serialized).toContain("main-test-case-name");
   });
 });
