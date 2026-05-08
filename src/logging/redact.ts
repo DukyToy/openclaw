@@ -17,6 +17,21 @@ const STRUCTURED_SECRET_FIELD_RE = new RegExp(
   String.raw`^(?:api[-_]?key|apiKey|token|secret|password|passwd|access|refresh|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|client[-_]?secret|clientSecret|${PAYMENT_CREDENTIAL_QUERY_KEYS}|${PAYMENT_CREDENTIAL_JSON_KEYS})$`,
   "i",
 );
+const STRUCTURED_APP_PASSWORD_FIELD_RE =
+  /^(?:apple|icloud|app[-_]?specific[-_]?password|appSpecificPassword|application[-_]?password)$/i;
+const APP_SPECIFIC_PASSWORD_RE = /\b([a-z]{4}-[a-z]{4}-[a-z]{4}-[a-z]{4})\b/g;
+const BENIGN_APP_PASSWORD_WORDS = new Set([
+  "case",
+  "claw",
+  "demo",
+  "file",
+  "main",
+  "name",
+  "open",
+  "path",
+  "slug",
+  "test",
+]);
 
 const DEFAULT_REDACT_PATTERNS: string[] = [
   // ENV-style assignments. Keep this case-sensitive so diagnostics like
@@ -136,6 +151,16 @@ function redactText(text: string, patterns: RegExp[]): string {
   return next;
 }
 
+function looksLikeAppSpecificPassword(candidate: string): boolean {
+  return candidate.split("-").every((part) => !BENIGN_APP_PASSWORD_WORDS.has(part.toLowerCase()));
+}
+
+function redactAppSpecificPasswords(text: string): string {
+  return replacePatternBounded(text, APP_SPECIFIC_PASSWORD_RE, (match: string, token: string) =>
+    looksLikeAppSpecificPassword(token) ? redactMatch(match, [token]) : match,
+  );
+}
+
 function resolveConfigRedaction(): RedactOptions {
   const cfg = readLoggingConfig();
   return {
@@ -207,7 +232,13 @@ function redactSensitiveFieldValueWithOptions(
   options: RedactOptions,
 ): string {
   const redacted = redactSensitiveText(value, options);
-  if (redacted !== value) {
+  const shouldRedactAppPassword = redacted !== value || STRUCTURED_APP_PASSWORD_FIELD_RE.test(key);
+  if (shouldRedactAppPassword) {
+    const appRedacted = redactAppSpecificPasswords(redacted);
+    if (appRedacted !== value) {
+      return appRedacted;
+    }
+  } else if (redacted !== value) {
     return redacted;
   }
   if (STRUCTURED_SECRET_FIELD_RE.test(key)) {
