@@ -187,6 +187,7 @@ Docs: https://docs.openclaw.ai
 
 ### Fixes
 
+- Auto-reply/dispatch: also bypass the harness `sourceVisibleReplies` default for any explicit source-reply command turn inside `resolveHarnessSourceVisibleRepliesDefault`, so authorized text-prefix slash commands (`CommandSource: "text"` + `CommandAuthorized: true`) take the same `undefined` path as native slash-menu invocations rather than falling through to a harness `message_tool` default that the consumer-site `prefersMessageToolDelivery` then has to ignore. Keeps the two short-circuits in sync via `isExplicitSourceReplyCommand`. Follow-up to a2f1d1dfd8. Refs #77260.
 - Cron/agents: recognize same-target `edit`↔`write` recovery in `isSameToolMutationAction`, so a successful `write` to a path clears an earlier failed `edit` on the same path. Stops cron from reporting fatal failures when an agent self-heals across `edit` and `write`, while preserving same-tool fingerprint matching, blocking different-target writes, and excluding tools (including `apply_patch`) whose real call args do not produce a stable `path` fingerprint segment. Fixes #79024. Thanks @RenzoMXD.
 - Agents/compaction: keep the recent tail after manual `/compact` when Pi returns an empty or no-op compaction summary, preventing blank checkpoints from replacing the live context.
 - Native commands: handle slash commands before workspace and agent-reply bootstrap so Telegram `/status` and other command-only native replies do not wait behind full agent turn setup.
