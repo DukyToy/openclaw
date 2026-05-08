@@ -51,6 +51,7 @@ const BASE_METHODS = [
   "plugin.approval.request",
   "plugin.approval.waitDecision",
   "plugin.approval.resolve",
+  "plugin.approval.resolveVerified",
   "plugins.uiDescriptors",
   "wizard.start",
   "wizard.next",

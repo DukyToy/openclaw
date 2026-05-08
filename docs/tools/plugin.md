@@ -273,6 +273,7 @@ current OpenClaw or a local checkout until a newer npm package is published.
   </Accordion>
 
   <Accordion title="Other">
+    - `agentkit` - World AgentKit HITL approvals for configured protected tools (disabled by default)
     - `browser` - bundled browser plugin for the browser tool, `openclaw browser` CLI, `browser.request` gateway method, browser runtime, and default browser control service (enabled by default; disable before replacing it)
     - `copilot-proxy` - VS Code Copilot Proxy bridge (disabled by default)
 
