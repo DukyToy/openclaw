@@ -62,7 +62,7 @@ vi.mock("../daemon/inspect.js", () => ({
 }));
 
 vi.mock("../daemon/runtime-paths.js", () => ({
-  renderSystemNodeWarning: vi.fn().mockReturnValue(undefined),
+  resolvePreferredNodePath: vi.fn().mockResolvedValue(undefined),
   resolveSystemNodeInfo: vi.fn().mockResolvedValue(null),
 }));
 
@@ -939,6 +939,87 @@ describe("maybeRepairGatewayServiceConfig", () => {
         await fs.rm(root, { recursive: true, force: true });
       }
     });
+  });
+
+  it("emits no Gateway runtime note when system Node is unsupported but a version-manager Node is in use", async () => {
+    const serviceAuditModule = await import("../daemon/service-audit.js");
+    const runtimePathsModule = await import("../daemon/runtime-paths.js");
+    vi.mocked(serviceAuditModule.needsNodeRuntimeMigration).mockReturnValue(true);
+    vi.mocked(runtimePathsModule.resolveSystemNodeInfo).mockResolvedValue({
+      path: "/usr/bin/node",
+      version: "20.20.2",
+      supported: false,
+    });
+    vi.mocked(runtimePathsModule.resolvePreferredNodePath).mockResolvedValue(
+      "/home/user/.nvm/versions/node/v22.22.2/bin/node",
+    );
+
+    mocks.readCommand.mockResolvedValue({
+      programArguments: gatewayProgramArguments,
+      environment: {},
+    });
+    mocks.auditGatewayServiceConfig.mockResolvedValue({
+      ok: false,
+      issues: [
+        {
+          code: testServiceAuditCodes.gatewayCommandMissing,
+          message: "Gateway service command does not match the current install.",
+          level: "recommended",
+        },
+      ],
+    });
+    mocks.buildGatewayInstallPlan.mockResolvedValue({
+      programArguments: gatewayProgramArguments,
+      workingDirectory: "/tmp",
+      environment: {},
+    });
+
+    await runRepair({ gateway: {} });
+
+    const gatewayRuntimeNotes = mocks.note.mock.calls.filter(
+      ([, title]) => title === "Gateway runtime",
+    );
+    expect(gatewayRuntimeNotes).toHaveLength(0);
+  });
+
+  it("emits the 'not found' Gateway runtime note when no Node 22+ is reachable anywhere", async () => {
+    const serviceAuditModule = await import("../daemon/service-audit.js");
+    const runtimePathsModule = await import("../daemon/runtime-paths.js");
+    vi.mocked(serviceAuditModule.needsNodeRuntimeMigration).mockReturnValue(true);
+    vi.mocked(runtimePathsModule.resolveSystemNodeInfo).mockResolvedValue({
+      path: "/usr/bin/node",
+      version: "20.20.2",
+      supported: false,
+    });
+    vi.mocked(runtimePathsModule.resolvePreferredNodePath).mockResolvedValue(undefined);
+
+    mocks.readCommand.mockResolvedValue({
+      programArguments: gatewayProgramArguments,
+      environment: {},
+    });
+    mocks.auditGatewayServiceConfig.mockResolvedValue({
+      ok: false,
+      issues: [
+        {
+          code: testServiceAuditCodes.gatewayCommandMissing,
+          message: "Gateway service command does not match the current install.",
+          level: "recommended",
+        },
+      ],
+    });
+    mocks.buildGatewayInstallPlan.mockResolvedValue({
+      programArguments: gatewayProgramArguments,
+      workingDirectory: "/tmp",
+      environment: {},
+    });
+
+    await runRepair({ gateway: {} });
+
+    const gatewayRuntimeNotes = mocks.note.mock.calls.filter(
+      ([, title]) => title === "Gateway runtime",
+    );
+    expect(gatewayRuntimeNotes).toHaveLength(1);
+    expect(gatewayRuntimeNotes[0]?.[0]).toMatch(/not found/);
   });
 });
 
