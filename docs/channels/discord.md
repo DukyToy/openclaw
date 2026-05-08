@@ -631,6 +631,7 @@ Use `bindings[].match.roles` to route Discord guild members to different agents 
   - `changed-only`: persist successful command-set fingerprints under the OpenClaw state directory (see `discord/slash-command-deploy-hashes.json`) and skip deploy REST unless the serialized command registrations change since the last recorded successful deploy.
 
   - `disabled`: skip automatic background deploy (useful when an external registrar owns commands). Clearing via `commands.native=false` remains explicit and unaffected.
+
 - Native command auth uses the same Discord allowlists/policies as normal message handling.
 - Commands may still be visible in Discord UI for users who are not authorized; execution still enforces OpenClaw auth and returns "not authorized".
 
