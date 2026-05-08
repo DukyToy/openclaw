@@ -17,6 +17,8 @@ export type MemoryConfig = {
   captureMaxChars?: number;
   recallMaxChars?: number;
   storageOptions?: Record<string, string>;
+  triggers?: string[];
+  categoryRules?: Partial<Record<MemoryCategory, string>>;
 };
 
 export const MEMORY_CATEGORIES = ["preference", "fact", "decision", "entity", "other"] as const;
@@ -86,6 +88,54 @@ function resolveEnvVars(value: string): string {
   });
 }
 
+function assertValidRegex(pattern: string, label: string): void {
+  try {
+    const r = new RegExp(pattern);
+    if (!r.source) {
+      throw new Error();
+    }
+  } catch {
+    throw new Error(`${label} is not a valid regex: ${pattern}`);
+  }
+}
+
+function resolveCategoryRules(raw: unknown): Partial<Record<MemoryCategory, string>> | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("categoryRules must be an object");
+  }
+  const result: Partial<Record<MemoryCategory, string>> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!MEMORY_CATEGORIES.includes(key as MemoryCategory)) {
+      throw new Error(`categoryRules key "${key}" must be one of: ${MEMORY_CATEGORIES.join(", ")}`);
+    }
+    if (typeof value !== "string") {
+      throw new Error(`categoryRules.${key} must be a string`);
+    }
+    assertValidRegex(value, `categoryRules.${key}`);
+    result[key as MemoryCategory] = value;
+  }
+  return result;
+}
+
+function resolveTriggers(raw: unknown): string[] | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new Error("triggers must be an array of regex strings");
+  }
+  return raw.map((item, i) => {
+    if (typeof item !== "string") {
+      throw new Error(`triggers[${i}] must be a string`);
+    }
+    assertValidRegex(item, `triggers[${i}]`);
+    return item;
+  });
+}
+
 function resolveEmbeddingModel(embedding: Record<string, unknown>): string {
   const model = typeof embedding.model === "string" ? embedding.model : DEFAULT_MODEL;
   if (typeof embedding.dimensions !== "number") {
@@ -111,6 +161,8 @@ export const memoryConfigSchema = {
         "captureMaxChars",
         "recallMaxChars",
         "storageOptions",
+        "triggers",
+        "categoryRules",
       ],
       "memory config",
     );
@@ -186,6 +238,8 @@ export const memoryConfigSchema = {
       captureMaxChars: captureMaxChars ?? DEFAULT_CAPTURE_MAX_CHARS,
       recallMaxChars: recallMaxChars ?? DEFAULT_RECALL_MAX_CHARS,
       ...(storageOptions ? { storageOptions } : {}),
+      triggers: resolveTriggers(cfg.triggers),
+      categoryRules: resolveCategoryRules(cfg.categoryRules),
     };
   },
   uiHints: {
@@ -242,6 +296,16 @@ export const memoryConfigSchema = {
       help: "Maximum prompt/query length embedded for memory recall. Lower for small local embedding models.",
       advanced: true,
       placeholder: String(DEFAULT_RECALL_MAX_CHARS),
+    },
+    categoryRules: {
+      label: "Category Rules",
+      advanced: true,
+      help: 'Object mapping category name to a regex string. Example: { "entity": "my boss|the client", "decision": "we decided|we will use" }. Valid categories: preference, fact, decision, entity, other.',
+    },
+    triggers: {
+      label: "Custom Capture Triggers",
+      advanced: true,
+      help: 'Additional regex patterns (as strings) that trigger auto-capture. Example: ["remember this", "we decided|we will use"]',
     },
     storageOptions: {
       label: "Storage Options",
