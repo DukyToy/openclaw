@@ -372,7 +372,7 @@ export async function handleNextcloudTalkInbound(params: {
     timestamp: message.timestamp,
     previousTimestamp,
     envelope: envelopeOptions,
-    body: rawBody,
+    body: effectiveBody,
   });
 
   const groupSystemPrompt = normalizeOptionalString(roomConfig?.systemPrompt);
@@ -442,6 +442,11 @@ export async function handleNextcloudTalkInbound(params: {
             typeof account.config.blockStreaming === "boolean"
               ? !account.config.blockStreaming
               : undefined,
+          // Nextcloud Talk bots reply directly in the room — automatic delivery is
+          // always correct here. Without this, group chats fall back to
+          // "message_tool_only" mode which suppresses the reply when the message
+          // tool has no applicable actions for this channel.
+          sourceReplyDeliveryMode: "automatic",
         },
       }),
     record: {
