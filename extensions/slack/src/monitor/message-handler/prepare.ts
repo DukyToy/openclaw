@@ -115,6 +115,29 @@ type SlackAuthorizationContext = {
   allowFromLower: string[];
 };
 
+type SlackMentionMetadata = {
+  mentionedUserIds: string[];
+  mentionedSubteamIds: string[];
+  hasAnyMention: boolean;
+  hasSubteamMention: boolean;
+};
+
+type SlackExplicitMentionState = {
+  explicitlyMentionedBotUser: boolean;
+  explicitlyMentionedBotSubteam: boolean;
+  explicitlyMentioned: boolean;
+};
+
+type SlackMentionContextPayload = Pick<
+  FinalizedMsgContext,
+  | "WasMentioned"
+  | "ExplicitlyMentionedBot"
+  | "MentionedUserIds"
+  | "MentionedSubteamIds"
+  | "ImplicitMentionKinds"
+  | "MentionSource"
+>;
+
 function collectUniqueSlackMentionIds(text: string, regex: RegExp): string[] {
   const ids: string[] = [];
   regex.lastIndex = 0;
@@ -125,6 +148,44 @@ function collectUniqueSlackMentionIds(text: string, regex: RegExp): string[] {
     }
   }
   return ids;
+}
+
+function collectSlackMentionMetadata(text: string): SlackMentionMetadata {
+  return {
+    mentionedUserIds: collectUniqueSlackMentionIds(text, SLACK_USER_MENTION_RE),
+    mentionedSubteamIds: collectUniqueSlackMentionIds(text, SLACK_SUBTEAM_MENTION_RE),
+    hasAnyMention: SLACK_ANY_MENTION_RE.test(text),
+    hasSubteamMention: text.includes(SLACK_SUBTEAM_MENTION_MARKER),
+  };
+}
+
+async function resolveSlackExplicitMentionState(params: {
+  ctx: SlackMonitorContext;
+  messageText: string;
+  mentionedUserIds: readonly string[];
+  hasSubteamMention: boolean;
+  source: "message" | "app_mention";
+}): Promise<SlackExplicitMentionState> {
+  const explicitlyMentionedBotUser = Boolean(
+    params.ctx.botUserId && params.mentionedUserIds.includes(params.ctx.botUserId),
+  );
+  const explicitlyMentionedBotSubteam =
+    Boolean(params.ctx.botUserId && params.hasSubteamMention) &&
+    (await isSlackSubteamMentionForBot({
+      client: params.ctx.app.client,
+      text: params.messageText,
+      botUserId: params.ctx.botUserId,
+      teamId: params.ctx.teamId,
+      log: logVerbose,
+    }));
+  return {
+    explicitlyMentionedBotUser,
+    explicitlyMentionedBotSubteam,
+    explicitlyMentioned:
+      explicitlyMentionedBotUser ||
+      explicitlyMentionedBotSubteam ||
+      params.source === "app_mention",
+  };
 }
 
 function resolveSlackMentionSource(params: {
@@ -150,6 +211,32 @@ function resolveSlackMentionSource(params: {
     return "implicit_thread";
   }
   return "none";
+}
+
+function buildSlackMentionContextPayload(params: {
+  isRoomish: boolean;
+  effectiveWasMentioned: boolean;
+  explicitlyMentioned: boolean;
+  mentionedUserIds: readonly string[];
+  mentionedSubteamIds: readonly string[];
+  matchedImplicitMentionKinds: readonly string[];
+  mentionSource: NonNullable<FinalizedMsgContext["MentionSource"]>;
+}): SlackMentionContextPayload {
+  if (!params.isRoomish) {
+    return {};
+  }
+  return {
+    WasMentioned: params.effectiveWasMentioned,
+    ExplicitlyMentionedBot: params.explicitlyMentioned,
+    MentionedUserIds: params.mentionedUserIds.length > 0 ? [...params.mentionedUserIds] : undefined,
+    MentionedSubteamIds:
+      params.mentionedSubteamIds.length > 0 ? [...params.mentionedSubteamIds] : undefined,
+    ImplicitMentionKinds:
+      params.matchedImplicitMentionKinds.length > 0
+        ? [...params.matchedImplicitMentionKinds]
+        : undefined,
+    MentionSource: params.mentionSource,
+  };
 }
 
 async function resolveSlackConversationContext(params: {
@@ -329,24 +416,16 @@ export async function prepareSlackMessage(params: {
   }
   const { senderId, allowFromLower } = authorization;
   const messageText = message.text ?? "";
-  const mentionedUserIds = collectUniqueSlackMentionIds(messageText, SLACK_USER_MENTION_RE);
-  const mentionedSubteamIds = collectUniqueSlackMentionIds(messageText, SLACK_SUBTEAM_MENTION_RE);
-  const hasAnyMention = SLACK_ANY_MENTION_RE.test(messageText);
-  const hasSubteamMention = messageText.includes(SLACK_SUBTEAM_MENTION_MARKER);
-  const explicitlyMentionedBotUser = Boolean(
-    ctx.botUserId && mentionedUserIds.includes(ctx.botUserId),
-  );
-  const explicitlyMentionedBotSubteam =
-    Boolean(ctx.botUserId && hasSubteamMention) &&
-    (await isSlackSubteamMentionForBot({
-      client: ctx.app.client,
-      text: messageText,
-      botUserId: ctx.botUserId,
-      teamId: ctx.teamId,
-      log: logVerbose,
-    }));
-  const explicitlyMentioned =
-    explicitlyMentionedBotUser || explicitlyMentionedBotSubteam || opts.source === "app_mention";
+  const mentionMetadata = collectSlackMentionMetadata(messageText);
+  const { mentionedUserIds, mentionedSubteamIds, hasAnyMention } = mentionMetadata;
+  const { explicitlyMentionedBotUser, explicitlyMentionedBotSubteam, explicitlyMentioned } =
+    await resolveSlackExplicitMentionState({
+      ctx,
+      messageText,
+      mentionedUserIds,
+      hasSubteamMention: mentionMetadata.hasSubteamMention,
+      source: opts.source,
+    });
   // Channels with `requireMention: false` and a non-`off` reply mode produce
   // a Slack-side thread on every top-level bot reply (because `replyToMode`
   // creates one). Seed thread routing for the root turn too, so the inbound
@@ -861,14 +940,15 @@ export async function prepareSlackMessage(params: {
       isThreadReply && threadTs && !threadSessionPreviousTimestamp ? true : undefined,
     ThreadLabel: threadLabel,
     Timestamp: message.ts ? Math.round(Number(message.ts) * 1000) : undefined,
-    WasMentioned: isRoomish ? effectiveWasMentioned : undefined,
-    ExplicitlyMentionedBot: isRoomish ? explicitlyMentioned : undefined,
-    MentionedUserIds: isRoomish && mentionedUserIds.length > 0 ? mentionedUserIds : undefined,
-    MentionedSubteamIds:
-      isRoomish && mentionedSubteamIds.length > 0 ? mentionedSubteamIds : undefined,
-    ImplicitMentionKinds:
-      isRoomish && matchedImplicitMentionKinds.length > 0 ? matchedImplicitMentionKinds : undefined,
-    MentionSource: isRoomish ? mentionSource : undefined,
+    ...buildSlackMentionContextPayload({
+      isRoomish,
+      effectiveWasMentioned,
+      explicitlyMentioned,
+      mentionedUserIds,
+      mentionedSubteamIds,
+      matchedImplicitMentionKinds,
+      mentionSource,
+    }),
     MediaPath: firstMedia?.path,
     MediaType: firstMedia?.contentType,
     MediaUrl: firstMedia?.path,

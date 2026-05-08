@@ -9,6 +9,14 @@ import type { ReplyThreadingPolicy } from "./types.js";
 /** Valid message channels for routing. */
 export type OriginatingChannelType = string & { readonly __originatingChannelBrand?: never };
 
+export type MentionSource =
+  | "explicit_bot"
+  | "subteam"
+  | "mention_pattern"
+  | "implicit_thread"
+  | "command_bypass"
+  | "none";
+
 type StickerContextMetadata = {
   cachedDescription?: string;
   emoji?: string;
@@ -215,13 +223,7 @@ export type MsgContext = {
   /** Provider-native implicit mention wake reasons present on this turn. */
   ImplicitMentionKinds?: string[];
   /** Provider-native source that caused the current mention decision. */
-  MentionSource?:
-    | "explicit_bot"
-    | "subteam"
-    | "mention_pattern"
-    | "implicit_thread"
-    | "command_bypass"
-    | "none";
+  MentionSource?: MentionSource;
   CommandAuthorized?: boolean;
   CommandSource?: "text" | "native";
   CommandTargetSessionKey?: string;
