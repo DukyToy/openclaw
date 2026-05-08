@@ -1418,7 +1418,8 @@ export const dispatchTelegramMessage = async ({
     !sentFallback &&
     !dispatchError &&
     !deliverySummary.delivered &&
-    !suppressSilentReplyFallback
+    !suppressSilentReplyFallback &&
+    !queuedFinal
   ) {
     const policySessionKey =
       ctxPayload.CommandSource === "native"
@@ -1446,9 +1447,24 @@ export const dispatchTelegramMessage = async ({
       queuedFinal,
       sentFallback,
     });
+  } else if (
+    !sentFallback &&
+    !dispatchError &&
+    !deliverySummary.delivered &&
+    !suppressSilentReplyFallback &&
+    queuedFinal
+  ) {
+    silentReplyDispatchLogger.debug(
+      "telegram turn skipped silent-reply fallback because a final reply was queued in flight",
+      {
+        hasSessionKey: Boolean(ctxPayload.SessionKey),
+        hasChatId: chatId != null,
+      },
+    );
   }
 
-  const hasFinalResponse = deliverySummary.delivered || sentFallback || suppressSilentReplyFallback;
+  const hasFinalResponse =
+    deliverySummary.delivered || sentFallback || suppressSilentReplyFallback || queuedFinal;
 
   if (statusReactionController && !hasFinalResponse) {
     void finalizeTelegramStatusReaction({ outcome: "error", hasFinalResponse: false }).catch(
