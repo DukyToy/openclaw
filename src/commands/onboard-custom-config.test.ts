@@ -106,17 +106,32 @@ it("uses expanded max_tokens for anthropic verification probes", () => {
 describe("applyCustomApiConfig", () => {
   it.each([
     {
-      name: "uses hard-min context window for newly added custom models",
+      name: "uses documented default context window for newly added custom models",
       existingContextWindow: undefined,
-      expectedContextWindow: CONTEXT_WINDOW_HARD_MIN_TOKENS,
+      expectedContextWindow: 200000,
     },
     {
-      name: "upgrades existing custom model context window when below hard minimum",
+      name: "upgrades invalid existing custom model context window",
       existingContextWindow: 2048,
-      expectedContextWindow: CONTEXT_WINDOW_HARD_MIN_TOKENS,
+      expectedContextWindow: 200000,
     },
     {
-      name: "preserves existing custom model context window when already above minimum",
+      name: "upgrades existing custom model context window from the generated hard-minimum default",
+      existingContextWindow: CONTEXT_WINDOW_HARD_MIN_TOKENS,
+      expectedContextWindow: 200000,
+    },
+    {
+      name: "upgrades existing custom model context window from the generated max-tokens default",
+      existingContextWindow: 4096,
+      expectedContextWindow: 200000,
+    },
+    {
+      name: "preserves explicit small custom model context windows",
+      existingContextWindow: 8192,
+      expectedContextWindow: 8192,
+    },
+    {
+      name: "preserves existing custom model context window when already above the generated defaults",
       existingContextWindow: 131072,
       expectedContextWindow: 131072,
     },
