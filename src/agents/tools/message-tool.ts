@@ -16,6 +16,10 @@ import { getScopedChannelsCommandSecretTargets } from "../../cli/command-secret-
 import { resolveMessageSecretScope } from "../../cli/message-secret-scope.js";
 import { getRuntimeConfig } from "../../config/config.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import {
+  getBootEchoContextForSession,
+  stripBootEchoFromOutboundText,
+} from "../../gateway/boot-echo-guard.js";
 import { GATEWAY_CLIENT_IDS, GATEWAY_CLIENT_MODES } from "../../gateway/protocol/client-info.js";
 import { getToolResult, runMessageAction } from "../../infra/outbound/message-action-runner.js";
 import { stringifyRouteThreadId } from "../../plugin-sdk/channel-route.js";
@@ -26,6 +30,7 @@ import { stripReasoningTagsFromText } from "../../shared/text/reasoning-tags.js"
 import { normalizeMessageChannel } from "../../utils/message-channel.js";
 import { resolveSessionAgentId } from "../agent-scope.js";
 import { listAllChannelSupportedActions, listChannelSupportedActions } from "../channel-tools.js";
+import { stripInternalRuntimeContext } from "../internal-runtime-context.js";
 import { channelTargetSchema, channelTargetsSchema, stringEnum } from "../schema/typebox.js";
 import type { AnyAgentTool } from "./common.js";
 import { jsonResult, readNumberParam, readStringParam } from "./common.js";
@@ -67,13 +72,30 @@ function stripFormattedReasoningMessage(text: string): string {
   return lines.slice(index).join("\n").trim();
 }
 
-function sanitizePresentationTextFields(value: unknown): unknown {
+function normalizeEscapedLineBreaksForVisibleText(text: string): string {
+  if (!text.includes("\\")) {
+    return text;
+  }
+  // The send path turns literal "\n" sequences into line breaks later; match
+  // that before privacy stripping so escaped delimiter lines cannot bypass it.
+  return text.replace(/\\r\\n|\\n|\\r/g, "\n");
+}
+
+function sanitizeUserVisibleToolText(text: string, bootPrompt: string | undefined): string {
+  const normalized = normalizeEscapedLineBreaksForVisibleText(text);
+  return stripBootEchoFromOutboundText(
+    stripInternalRuntimeContext(stripFormattedReasoningMessage(normalized)),
+    bootPrompt,
+  );
+}
+
+function sanitizePresentationTextFields(value: unknown, bootPrompt: string | undefined): unknown {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return value;
   }
   const presentation = { ...(value as Record<string, unknown>) };
   if (typeof presentation.title === "string") {
-    presentation.title = stripFormattedReasoningMessage(presentation.title);
+    presentation.title = sanitizeUserVisibleToolText(presentation.title, bootPrompt);
   }
   if (Array.isArray(presentation.blocks)) {
     presentation.blocks = presentation.blocks.map((block) => {
@@ -83,7 +105,7 @@ function sanitizePresentationTextFields(value: unknown): unknown {
       const sanitizedBlock = { ...(block as Record<string, unknown>) };
       for (const field of ["text", "placeholder"]) {
         if (typeof sanitizedBlock[field] === "string") {
-          sanitizedBlock[field] = stripFormattedReasoningMessage(sanitizedBlock[field]);
+          sanitizedBlock[field] = sanitizeUserVisibleToolText(sanitizedBlock[field], bootPrompt);
         }
       }
       if (Array.isArray(sanitizedBlock.buttons)) {
@@ -93,7 +115,7 @@ function sanitizePresentationTextFields(value: unknown): unknown {
           }
           const sanitizedButton = { ...(button as Record<string, unknown>) };
           if (typeof sanitizedButton.label === "string") {
-            sanitizedButton.label = stripFormattedReasoningMessage(sanitizedButton.label);
+            sanitizedButton.label = sanitizeUserVisibleToolText(sanitizedButton.label, bootPrompt);
           }
           return sanitizedButton;
         });
@@ -105,7 +127,7 @@ function sanitizePresentationTextFields(value: unknown): unknown {
           }
           const sanitizedOption = { ...(option as Record<string, unknown>) };
           if (typeof sanitizedOption.label === "string") {
-            sanitizedOption.label = stripFormattedReasoningMessage(sanitizedOption.label);
+            sanitizedOption.label = sanitizeUserVisibleToolText(sanitizedOption.label, bootPrompt);
           }
           return sanitizedOption;
         });
@@ -791,14 +813,28 @@ export function createMessageTool(options?: MessageToolOptions): AnyAgentTool {
       // Shallow-copy so we don't mutate the original event args (used for logging/dedup).
       const params = { ...(args as Record<string, unknown>) };
 
-      // Strip reasoning tags from text fields — models may include <think>…</think>
-      // in tool arguments, and the messaging tool send path has no other tag filtering.
+      // Sanitize outbound text fields in three layers:
+      //
+      // 1. `stripReasoningTagsFromText` — drops `<think>...</think>` blocks
+      //    that some models emit into tool arguments.
+      // 2. `stripInternalRuntimeContext` — removes internal-runtime-context
+      //    delimited blocks (the same strip applied to final replies via
+      //    `sanitizeUserFacingText`). Catches wrapped BOOT.md or webchat
+      //    runtime-context echoes that preserve the marker lines.
+      // 3. `stripBootEchoFromOutboundText` — defense-in-depth check against
+      //    the active boot prompt for this session. Catches verbatim echoes
+      //    that paraphrase out the wrapper markers but reproduce a
+      //    substantial chunk of the boot prompt content. Refs #53732.
+      const bootPromptForSession = getBootEchoContextForSession(options?.agentSessionKey);
       for (const field of ["text", "content", "message", "caption"]) {
         if (typeof params[field] === "string") {
-          params[field] = stripFormattedReasoningMessage(params[field]);
+          params[field] = sanitizeUserVisibleToolText(params[field], bootPromptForSession);
         }
       }
-      params.presentation = sanitizePresentationTextFields(params.presentation);
+      params.presentation = sanitizePresentationTextFields(
+        params.presentation,
+        bootPromptForSession,
+      );
 
       const action = readStringParam(params, "action", {
         required: true,
