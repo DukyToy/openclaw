@@ -151,6 +151,7 @@ Docs: https://docs.openclaw.ai
 
 ### Fixes
 
+- Nextcloud Talk: parse structured message bodies (`{"message":"...","parameters":{...}}`) delivered by the Talk webhook so @-mention detection and command gating operate on the plain-text content rather than the raw JSON envelope; agents in group rooms with `requireMention: true` now correctly respond to explicit @-mentions. Thanks @iclem.
 - QQBot: route gateway WebSocket connections through the ambient proxy agent so deployments with `https_proxy`, `HTTPS_PROXY`, or `HTTP_PROXY` can reach the QQ gateway. (#72961) Thanks @xialonglee.
 - Memory/QMD: warn with a manual stale collection removal hint when QMD reports a path/pattern conflict but `collection list` lacks verifiable metadata, avoiding unsafe stderr-only rebinds. Refs #71783. (#72297) Thanks @MonkeyLeeT.
 - Models/auth: make `openclaw models status --check` and dashboard auth health honor effective auth profile order while keeping stale profiles visible. (#79685) Thanks @nimbleenigma.
