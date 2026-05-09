@@ -4,6 +4,10 @@ Docs: https://docs.openclaw.ai
 
 ## 2026.5.8
 
+### Fixes
+
+- CLI/message: add `--timeout <ms>` to `openclaw message send` (default 30000) so delivery requests can no longer hang indefinitely. SIGTERM/SIGINT handlers in `executeGatewayRequestWithScopes` properly clean up listeners after request settles, allowing external supervisors like `timeout(1)` to interrupt stuck requests without leaking signal handlers. Fixes #75895. Thanks @EronFan.
+
 ### Changes
 
 - Chat commands: add `/think default` and `/fast default` to clear session overrides and inherit configured/provider defaults. (#79385) Thanks @VACInc.
