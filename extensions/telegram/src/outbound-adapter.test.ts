@@ -41,9 +41,9 @@ describe("telegramOutbound", () => {
         accountId: "ops",
         replyToMessageId: 900,
         messageThreadId: 12,
-        textMode: "html",
       }),
     );
+    expect(sendMessageTelegramMock.mock.calls[0]?.[2]).not.toHaveProperty("textMode");
     expect(result).toEqual({ channel: "telegram", messageId: "tg-media" });
   });
 
@@ -68,6 +68,7 @@ describe("telegramOutbound", () => {
       },
       mediaLocalRoots: ["/tmp/media"],
       accountId: "ops",
+      formatting: { parseMode: "HTML" },
       deps: { sendTelegram: sendMessageTelegramMock },
     });
 
@@ -79,6 +80,7 @@ describe("telegramOutbound", () => {
       expect.objectContaining({
         mediaUrl: "https://example.com/1.jpg",
         mediaLocalRoots: ["/tmp/media"],
+        textMode: "html",
         quoteText: "quoted",
         buttons: [[{ text: "Allow Once", callback_data: "/approve abc allow-once" }]],
       }),
@@ -90,6 +92,7 @@ describe("telegramOutbound", () => {
       expect.objectContaining({
         mediaUrl: "https://example.com/2.jpg",
         mediaLocalRoots: ["/tmp/media"],
+        textMode: "html",
         quoteText: "quoted",
       }),
     );
@@ -181,11 +184,7 @@ describe("telegramOutbound", () => {
         text: "hello",
         deps: { sendTelegram: sendMessageTelegramMock },
       });
-      expect(sendMessageTelegramMock).toHaveBeenLastCalledWith(
-        "12345",
-        "hello",
-        expect.objectContaining({ textMode: "html" }),
-      );
+      expect(sendMessageTelegramMock.mock.calls.at(-1)?.[2]).not.toHaveProperty("textMode");
     };
     const proveMedia = async () => {
       sendMessageTelegramMock.mockResolvedValueOnce({ messageId: "tg-media", chatId: "12345" });
