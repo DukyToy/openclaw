@@ -1562,7 +1562,8 @@ async function deliverOutboundPayloadsCore(
             interactive: effectivePayload.interactive,
             channelData: effectivePayload.channelData,
           }) ||
-          effectivePayload.audioAsVoice === true)
+          effectivePayload.audioAsVoice === true ||
+          Boolean(effectivePayload.mediaUrl || effectivePayload.mediaUrls?.length))
       ) {
         const delivery = await handler.sendPayload(
           effectivePayload,
