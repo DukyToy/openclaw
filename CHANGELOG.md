@@ -4,6 +4,10 @@ Docs: https://docs.openclaw.ai
 
 ## 2026.5.8
 
+### Fixes
+
+- Security/Audit: stop warning about npm plugin and hook install records when an unpinned requested spec is backed by an exact pinned resolved spec and non-empty integrity.
+
 ### Changes
 
 - Plugins/ACPX: accept an optional `args` array in `agents.<name>` config so paths and flag values containing spaces stay intact when spawning ACP agent processes. Thanks @TheArchitectit and @BunsDev.
