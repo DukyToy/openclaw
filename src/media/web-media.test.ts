@@ -322,18 +322,17 @@ describe("loadWebMedia", () => {
     }
   });
 
-  it("rejects host-read text files outside local roots", async () => {
-    const secretFile = path.join(fixtureRoot, "secret.txt");
-    await fs.writeFile(secretFile, "secret", "utf8");
-    await expectLoadWebMediaErrorCode(
-      loadWebMedia(secretFile, {
-        maxBytes: 1024 * 1024,
-        localRoots: "any",
-        readFile: async (filePath) => await fs.readFile(filePath),
-        hostReadCapability: true,
-      }),
-      "path-not-allowed",
-    );
+  it("allows validated host-read TXT files", async () => {
+    const txtFile = path.join(fixtureRoot, "notes.txt");
+    await fs.writeFile(txtFile, "plain text\n", "utf8");
+    const result = await loadWebMedia(txtFile, {
+      maxBytes: 1024 * 1024,
+      localRoots: "any",
+      readFile: async (filePath) => await fs.readFile(filePath),
+      hostReadCapability: true,
+    });
+    expect(result.kind).toBe("document");
+    expect(result.contentType).toBe("text/plain");
   });
 
   it("rejects renamed host-read text files even when the extension looks allowed", async () => {
@@ -376,6 +375,31 @@ describe("loadWebMedia", () => {
     expect(result.contentType).toBe("text/markdown");
   });
 
+  it.each([
+    {
+      label: "JSON",
+      fileName: "data.json",
+      body: '{"ok":true}\n',
+      contentType: "application/json",
+    },
+    {
+      label: "YAML",
+      fileName: "config.yaml",
+      body: "ok: true\n",
+      contentType: "application/yaml",
+    },
+    {
+      label: "YML",
+      fileName: "config.yml",
+      body: "ok: true\n",
+      contentType: "application/yaml",
+    },
+  ])("allows host-read $label files", async ({ fileName, body, contentType }) => {
+    const result = await loadDocumentWithHostRead(fileName, body);
+    expect(result.kind).toBe("document");
+    expect(result.contentType).toBe(contentType);
+  });
+
   it("rejects binary data disguised as a CSV file", async () => {
     const fakeCsv = path.join(fixtureRoot, "evil.csv");
     // Write ZIP magic bytes — file-type detects application/zip (not image, not CSV),
@@ -395,7 +419,11 @@ describe("loadWebMedia", () => {
   it.each([
     { label: "CSV", fileName: "opaque.csv" },
     { label: "Markdown", fileName: "opaque.md" },
-  ])("rejects opaque non-NUL binary data disguised as %s", async ({ fileName }) => {
+    { label: "TXT", fileName: "opaque.txt" },
+    { label: "JSON", fileName: "opaque.json" },
+    { label: "YAML", fileName: "opaque.yaml" },
+    { label: "YML", fileName: "opaque.yml" },
+  ])("rejects opaque non-NUL binary data disguised as $label", async ({ fileName }) => {
     const fakeTextFile = path.join(fixtureRoot, fileName);
     const opaqueBinary = Buffer.alloc(9000);
     for (let i = 0; i < opaqueBinary.length; i += 1) {
