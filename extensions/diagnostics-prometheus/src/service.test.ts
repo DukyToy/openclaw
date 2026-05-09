@@ -215,6 +215,19 @@ describe("diagnostics-prometheus service", () => {
       store,
       {
         ...baseEvent(),
+        type: "message.dispatch.completed",
+        channel: "telegram/custom",
+        source: "webhook with secret sk-test",
+        durationMs: 300,
+        outcome: "completed",
+        reason: "progress draft / message tool 123",
+      },
+      trusted,
+    );
+    __test__.recordDiagnosticEvent(
+      store,
+      {
+        ...baseEvent(),
         type: "session.turn.created",
         runId: "run-should-not-export",
         agentId: "agent.default",
@@ -237,6 +250,12 @@ describe("diagnostics-prometheus service", () => {
     );
     expect(rendered).toContain(
       'openclaw_message_dispatch_duration_seconds_sum{channel="telegram",outcome="completed",reason="none",source="webhook"} 0.25',
+    );
+    expect(rendered).toContain(
+      'openclaw_message_dispatch_completed_total{channel="unknown",outcome="completed",reason="none",source="unknown"} 1',
+    );
+    expect(rendered).toContain(
+      'openclaw_message_dispatch_duration_seconds_sum{channel="unknown",outcome="completed",reason="none",source="unknown"} 0.3',
     );
     expect(rendered).toContain(
       'openclaw_session_turn_created_total{agent="agent.default",channel="telegram",trigger="user"} 1',

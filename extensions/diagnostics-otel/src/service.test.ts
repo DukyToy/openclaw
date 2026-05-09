@@ -337,6 +337,24 @@ describe("diagnostics-otel service", () => {
       outcome: "completed",
     });
     emitDiagnosticEvent({
+      type: "message.received",
+      channel: "telegram/custom",
+      source: "webhook with secret sk-test",
+    });
+    emitDiagnosticEvent({
+      type: "message.dispatch.started",
+      channel: "telegram/custom",
+      source: "webhook with secret sk-test",
+    });
+    emitDiagnosticEvent({
+      type: "message.dispatch.completed",
+      channel: "telegram/custom",
+      source: "webhook with secret sk-test",
+      durationMs: 30,
+      outcome: "completed",
+      reason: "progress draft / message tool 123",
+    });
+    emitDiagnosticEvent({
       type: "message.processed",
       channel: "telegram",
       chatId: "chat-should-not-export",
@@ -372,11 +390,21 @@ describe("diagnostics-otel service", () => {
       "openclaw.channel": "telegram",
       "openclaw.source": "webhook",
     });
+    expect(telemetryState.counters.get("openclaw.message.received")?.add).toHaveBeenCalledWith(1, {
+      "openclaw.channel": "unknown",
+      "openclaw.source": "unknown",
+    });
     expect(
       telemetryState.counters.get("openclaw.message.dispatch.started")?.add,
     ).toHaveBeenCalledWith(1, {
       "openclaw.channel": "telegram",
       "openclaw.source": "webhook",
+    });
+    expect(
+      telemetryState.counters.get("openclaw.message.dispatch.started")?.add,
+    ).toHaveBeenCalledWith(1, {
+      "openclaw.channel": "unknown",
+      "openclaw.source": "unknown",
     });
     expect(
       telemetryState.counters.get("openclaw.message.dispatch.completed")?.add,
@@ -389,6 +417,16 @@ describe("diagnostics-otel service", () => {
       }),
     );
     expect(
+      telemetryState.counters.get("openclaw.message.dispatch.completed")?.add,
+    ).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({
+        "openclaw.channel": "unknown",
+        "openclaw.reason": "none",
+        "openclaw.source": "unknown",
+      }),
+    );
+    expect(
       telemetryState.histograms.get("openclaw.message.dispatch.duration_ms")?.record,
     ).toHaveBeenCalledWith(
       25,
@@ -396,6 +434,16 @@ describe("diagnostics-otel service", () => {
         "openclaw.channel": "telegram",
         "openclaw.outcome": "completed",
         "openclaw.source": "webhook",
+      }),
+    );
+    expect(
+      telemetryState.histograms.get("openclaw.message.dispatch.duration_ms")?.record,
+    ).toHaveBeenCalledWith(
+      30,
+      expect.objectContaining({
+        "openclaw.channel": "unknown",
+        "openclaw.reason": "none",
+        "openclaw.source": "unknown",
       }),
     );
     expect(telemetryState.counters.get("openclaw.message.processed")?.add).toHaveBeenCalled();
