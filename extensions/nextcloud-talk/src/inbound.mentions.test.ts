@@ -25,14 +25,14 @@ describe("parseStructuredNextcloudTalkBody", () => {
     expect(result.mentionEntries).toEqual([]);
   });
 
-  it("strips placeholder tokens and sets structured=true for a valid structured body", () => {
+  it("strips bot mention placeholder and sets structured=true for a valid structured body", () => {
     const raw = JSON.stringify({
       message: "Hey {mention0}, how are you?",
       parameters: {
         mention0: { type: "user", id: "agent", name: "iClaw" },
       },
     });
-    const result = parseStructuredNextcloudTalkBody(raw);
+    const result = parseStructuredNextcloudTalkBody(raw, new Set(["agent"]));
     expect(result.text).toBe("Hey , how are you?");
     expect(result.structured).toBe(true);
     expect(result.mentionEntries).toHaveLength(1);
@@ -44,6 +44,18 @@ describe("parseStructuredNextcloudTalkBody", () => {
     });
   });
 
+  it("substitutes non-bot user mention with display name when botIds not provided", () => {
+    const raw = JSON.stringify({
+      message: "Hey {mention0}",
+      parameters: {
+        mention0: { type: "user", id: "agent", name: "iClaw" },
+      },
+    });
+    const result = parseStructuredNextcloudTalkBody(raw);
+    expect(result.text).toBe("Hey iClaw");
+    expect(result.structured).toBe(true);
+  });
+
   it("produces empty text for a mention-only structured body", () => {
     const raw = JSON.stringify({
       message: "{mention-user1}",
@@ -51,19 +63,19 @@ describe("parseStructuredNextcloudTalkBody", () => {
         "mention-user1": { type: "user", id: "agent", name: "iClaw" },
       },
     });
-    const result = parseStructuredNextcloudTalkBody(raw);
+    const result = parseStructuredNextcloudTalkBody(raw, new Set(["agent"]));
     expect(result.text).toBe("");
     expect(result.structured).toBe(true);
   });
 
-  it("strips placeholder before a command so command parsing can see it", () => {
+  it("strips bot mention before a command so command parsing can see it", () => {
     const raw = JSON.stringify({
       message: "{mention0} /reset",
       parameters: {
         mention0: { type: "user", id: "agent" },
       },
     });
-    const result = parseStructuredNextcloudTalkBody(raw);
+    const result = parseStructuredNextcloudTalkBody(raw, new Set(["agent"]));
     expect(result.text).toBe("/reset");
     expect(result.structured).toBe(true);
   });
@@ -99,13 +111,13 @@ describe("parseStructuredNextcloudTalkBody", () => {
         m: { type: "user", "mention-id": "agent@cloud.example.com" },
       },
     });
-    const result = parseStructuredNextcloudTalkBody(raw);
+    const result = parseStructuredNextcloudTalkBody(raw, new Set(["agent@cloud.example.com"]));
     expect(result.mentionEntries[0]?.mentionId).toBe("agent@cloud.example.com");
-    // placeholder stripped
+    // bot mention stripped
     expect(result.text).toBe("ping");
   });
 
-  it("multiple mention entries are all captured and placeholders stripped", () => {
+  it("multiple mention entries are all captured; nameless user entries produce empty string", () => {
     const raw = JSON.stringify({
       message: "{a} and {b}",
       parameters: {
@@ -118,7 +130,21 @@ describe("parseStructuredNextcloudTalkBody", () => {
     expect(result.mentionEntries.map((e) => e.id)).toEqual(
       expect.arrayContaining(["alice", "bob"]),
     );
+    // alice and bob have no display name — substituted with "" (name ?? "")
     expect(result.text).toBe("and");
+  });
+
+  it("preserves non-bot user mention display name while stripping the bot mention", () => {
+    const raw = JSON.stringify({
+      message: "{mention0} ask {mention1} about deploy",
+      parameters: {
+        mention0: { type: "user", id: "openclaw-bot", name: "OpenClaw" },
+        mention1: { type: "user", id: "bob", name: "Bob" },
+      },
+    });
+    const result = parseStructuredNextcloudTalkBody(raw, new Set(["openclaw-bot"]));
+    expect(result.text).toBe("ask Bob about deploy");
+    expect(result.structured).toBe(true);
   });
 
   it("substitutes non-user rich objects with their display name instead of stripping", () => {
@@ -132,7 +158,7 @@ describe("parseStructuredNextcloudTalkBody", () => {
         mention0: { type: "user", id: "agent" },
       },
     });
-    const result = parseStructuredNextcloudTalkBody(raw);
+    const result = parseStructuredNextcloudTalkBody(raw, new Set(["agent"]));
     expect(result.text).toBe("look at Daily standup and");
     expect(result.structured).toBe(true);
   });

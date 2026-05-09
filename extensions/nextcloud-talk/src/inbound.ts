@@ -44,7 +44,10 @@ export type ParsedNextcloudTalkBody = {
   mentionEntries: NextcloudTalkMentionEntry[];
 };
 
-export function parseStructuredNextcloudTalkBody(raw: string): ParsedNextcloudTalkBody {
+export function parseStructuredNextcloudTalkBody(
+  raw: string,
+  botIds?: ReadonlySet<string>,
+): ParsedNextcloudTalkBody {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("{")) {
     return { text: raw, structured: false, mentionEntries: [] };
@@ -79,14 +82,21 @@ export function parseStructuredNextcloudTalkBody(raw: string): ParsedNextcloudTa
             : undefined,
       name: typeof value?.name === "string" ? value.name : undefined,
     }));
-    // Strip bot-mention placeholders (`{mention0}`, `{mention-user1}`) so that
-    // command parsing and agent dispatch see clean text. Non-user rich objects
+    // Strip the bot's own mention placeholder so command parsing and agent
+    // dispatch see clean text. Non-bot user mentions and non-user rich objects
     // (calls, files, links) are substituted with their display name so the
-    // agent still sees the content the user saw.
+    // agent sees the content the user saw.
     const text = mentionEntries
       .reduce((acc, entry) => {
         const isUser = (entry.type ?? "").toLowerCase() === "user";
-        const replacement = isUser ? "" : (entry.name ?? "");
+        const isBotMention =
+          isUser &&
+          botIds !== undefined &&
+          [entry.id, entry.mentionId]
+            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+            .map((v) => v.trim().toLowerCase())
+            .some((v) => botIds.has(v));
+        const replacement = isBotMention ? "" : (entry.name ?? "");
         return acc.replace(new RegExp(`\\{${entry.key}\\}`, "g"), replacement);
       }, rawMessage)
       .trim();
@@ -96,24 +106,28 @@ export function parseStructuredNextcloudTalkBody(raw: string): ParsedNextcloudTa
   }
 }
 
+function buildNextcloudTalkBotIds(account: ResolvedNextcloudTalkAccount): Set<string> {
+  const ids = new Set<string>();
+  const accountId = account.accountId.trim().toLowerCase();
+  if (accountId) {
+    ids.add(accountId);
+  }
+  const configuredApiUser = account.config.apiUser?.trim().toLowerCase();
+  if (configuredApiUser) {
+    ids.add(configuredApiUser);
+    const apiLocalPart = configuredApiUser.split("@")[0]?.trim();
+    if (apiLocalPart) {
+      ids.add(apiLocalPart.toLowerCase());
+    }
+  }
+  return ids;
+}
+
 export function resolveExplicitNextcloudTalkMention(params: {
   mentionEntries: NextcloudTalkMentionEntry[];
   account: ResolvedNextcloudTalkAccount;
 }): boolean {
-  const configuredApiUser = params.account.config.apiUser?.trim().toLowerCase();
-  const accountId = params.account.accountId.trim().toLowerCase();
-  const expectedIds = new Set<string>();
-  if (accountId) {
-    expectedIds.add(accountId);
-  }
-  if (configuredApiUser) {
-    expectedIds.add(configuredApiUser);
-    const apiLocalPart = configuredApiUser.split("@")[0]?.trim();
-    if (apiLocalPart) {
-      expectedIds.add(apiLocalPart.toLowerCase());
-    }
-  }
-
+  const expectedIds = buildNextcloudTalkBotIds(params.account);
   return params.mentionEntries.some((entry) => {
     if ((entry.type ?? "").toLowerCase() !== "user") {
       return false;
@@ -167,7 +181,8 @@ export async function handleNextcloudTalkInbound(params: {
   if (!rawBody) {
     return;
   }
-  const parsedBody = parseStructuredNextcloudTalkBody(rawBody);
+  const botIds = buildNextcloudTalkBotIds(account);
+  const parsedBody = parseStructuredNextcloudTalkBody(rawBody, botIds);
   // For structured bodies, use the stripped text; fall back to rawBody for plain text.
   const effectiveBody = parsedBody.structured ? parsedBody.text : rawBody;
   if (!effectiveBody) {
