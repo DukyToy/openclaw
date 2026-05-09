@@ -561,6 +561,7 @@ export const agentHandlers: GatewayRequestHandlers = {
       sessionKey?: string;
       thinking?: string;
       deliver?: boolean;
+      directDelivery?: boolean;
       attachments?: Array<{
         type?: string;
         mimeType?: string;
@@ -634,6 +635,7 @@ export const agentHandlers: GatewayRequestHandlers = {
       typeof request.bestEffortDeliver === "boolean" ? request.bestEffortDeliver : undefined;
 
     let message = (request.message ?? "").trim();
+    const originalDirectDeliveryMessage = message;
     if (!isRawModelRun) {
       message = annotateInterSessionPromptText(message, inputProvenance);
     }
@@ -694,6 +696,12 @@ export const agentHandlers: GatewayRequestHandlers = {
         return;
       }
     }
+    const shouldPreserveDirectDeliveryInput =
+      request.directDelivery === true &&
+      request.deliver === true &&
+      !isRawModelRun &&
+      !request.internalEvents?.length &&
+      images.length === 0;
 
     // Accept internal non-delivery sources (heartbeat, cron, webhook) as valid
     // channel hints so subagent spawns from those parent runs are not rejected.
@@ -846,7 +854,9 @@ export const agentHandlers: GatewayRequestHandlers = {
     let skipTimestampInjection = false;
     let shouldPrependStartupContext = false;
 
-    const resetCommandMatch = message.match(RESET_COMMAND_RE);
+    const resetCommandMatch = shouldPreserveDirectDeliveryInput
+      ? null
+      : message.match(RESET_COMMAND_RE);
     if (resetCommandMatch && requestedSessionKey) {
       if (!canResetSession) {
         respond(
@@ -1282,6 +1292,8 @@ export const agentHandlers: GatewayRequestHandlers = {
         : resolvedChannel);
 
     const deliver = request.deliver === true && resolvedChannel !== INTERNAL_MESSAGE_CHANNEL;
+    const directDeliveryText =
+      shouldPreserveDirectDeliveryInput && deliver ? originalDirectDeliveryMessage : undefined;
 
     // Register before the accepted ack so an immediate chat.abort/sessions.abort
     // cannot race the active-run entry. Agent RPC runs use the agent timeout;
@@ -1405,6 +1417,8 @@ export const agentHandlers: GatewayRequestHandlers = {
             sessionKey: resolvedSessionKey,
             thinking: request.thinking,
             deliver,
+            directDelivery: request.directDelivery === true,
+            directDeliveryText,
             deliveryTargetMode,
             channel: resolvedChannel,
             accountId: resolvedAccountId,

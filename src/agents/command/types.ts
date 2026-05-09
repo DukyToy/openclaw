@@ -61,6 +61,10 @@ export type AgentCommandOpts = {
   json?: boolean;
   timeout?: string;
   deliver?: boolean;
+  /** Internal: bypass the agent turn for trusted CLI/RPC notification sends. */
+  directDelivery?: boolean;
+  /** Internal: direct notification text for explicit direct-delivery paths. */
+  directDeliveryText?: string;
   /** Override delivery target (separate from session routing). */
   replyTo?: string;
   /** Override delivery channel (separate from session routing). */

@@ -169,7 +169,7 @@ async function agentViaGatewayCommand(opts: AgentCliOpts, runtime: RuntimeEnv) {
 
   const response: GatewayAgentResponse = await withProgress(
     {
-      label: "Waiting for agent reply…",
+      label: opts.deliver ? "Sending message…" : "Waiting for agent reply…",
       indeterminate: true,
       enabled: opts.json !== true,
     },
@@ -186,6 +186,7 @@ async function agentViaGatewayCommand(opts: AgentCliOpts, runtime: RuntimeEnv) {
           sessionKey,
           thinking: opts.thinking,
           deliver: Boolean(opts.deliver),
+          directDelivery: Boolean(opts.deliver),
           channel,
           replyChannel: opts.replyChannel,
           replyAccountId: opts.replyAccount,
@@ -233,6 +234,7 @@ export async function agentCliCommand(opts: AgentCliOpts, runtime: RuntimeEnv, d
     ...opts,
     agentId: opts.agent,
     replyAccountId: opts.replyAccount,
+    directDelivery: Boolean(opts.deliver),
     cleanupBundleMcpOnRunEnd: true,
     cleanupCliLiveSessionOnRunEnd: true,
   };
