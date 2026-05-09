@@ -11,6 +11,7 @@ import {
   resetSubagentRegistryForTests,
 } from "../../agents/subagent-registry.js";
 import type { ModelDefinitionConfig } from "../../config/types.models.js";
+import type { ProviderUsageSnapshot } from "../../infra/provider-usage.js";
 import {
   completeTaskRunByRunId,
   createQueuedTaskRun,
@@ -35,6 +36,32 @@ vi.mock("../../agents/harness/builtin-pi.js", () => ({
       throw new Error("not used in status tests");
     },
   }),
+}));
+
+const usageMocks = vi.hoisted(() => ({
+  formatUsageWindowSummary: vi.fn(() => undefined as string | undefined),
+  loadProviderUsageSummary: vi.fn(async () => ({
+    updatedAt: 0,
+    providers: [] as ProviderUsageSnapshot[],
+  })),
+  resolveUsageProviderId: vi.fn((provider?: string | null) => {
+    const normalized = provider?.trim().toLowerCase();
+    if (
+      normalized === "anthropic" ||
+      normalized === "github-copilot" ||
+      normalized === "google-gemini-cli" ||
+      normalized === "openai-codex"
+    ) {
+      return normalized;
+    }
+    return undefined;
+  }),
+}));
+
+vi.mock("../../infra/provider-usage.js", () => ({
+  formatUsageWindowSummary: usageMocks.formatUsageWindowSummary,
+  loadProviderUsageSummary: usageMocks.loadProviderUsageSummary,
+  resolveUsageProviderId: usageMocks.resolveUsageProviderId,
 }));
 
 const baseCfg = baseCommandTestConfig;
@@ -88,6 +115,14 @@ function registerStatusCodexHarness(): void {
   };
   registerAgentHarness(harness, { ownerPluginId: "codex" });
 }
+
+beforeEach(() => {
+  usageMocks.formatUsageWindowSummary.mockReset();
+  usageMocks.formatUsageWindowSummary.mockReturnValue(undefined);
+  usageMocks.loadProviderUsageSummary.mockReset();
+  usageMocks.loadProviderUsageSummary.mockResolvedValue({ updatedAt: 0, providers: [] });
+  usageMocks.resolveUsageProviderId.mockClear();
+});
 
 afterEach(() => {
   clearAgentHarnesses();
@@ -606,79 +641,72 @@ describe("buildStatusReply subagent summary", () => {
           }),
           "utf8",
         );
-        const usageResetBase = Math.floor(Date.now() / 1000);
-        const usageFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-          return new Response(
-            JSON.stringify({
-              rate_limit: {
-                primary_window: {
-                  limit_window_seconds: 18_000,
-                  used_percent: 9,
-                  reset_at: usageResetBase + 60 * 60,
-                },
-                secondary_window: {
-                  limit_window_seconds: 604_800,
-                  used_percent: 30,
-                  reset_at: usageResetBase + 3 * 24 * 60 * 60,
-                },
+        const expectedAgentDir = path.dirname(authPath);
+        usageMocks.loadProviderUsageSummary.mockResolvedValue({
+          updatedAt: 0,
+          providers: [
+            {
+              provider: "openai-codex",
+              displayName: "Codex",
+              windows: [{ label: "weekly", usedPercent: 23 }],
+            },
+          ],
+        });
+        usageMocks.formatUsageWindowSummary.mockReturnValue("Week 77% left");
+
+        const commonParams = {
+          sessionEntry: {
+            sessionId: "sess-status-codex-oauth",
+            updatedAt: 0,
+          },
+          sessionKey: "agent:main:main",
+          parentSessionKey: "agent:main:main",
+          sessionScope: "per-sender" as const,
+          statusChannel: "mobilechat",
+          provider: "openai",
+          model: "gpt-5.5",
+          contextTokens: 32_000,
+          resolvedFastMode: false,
+          resolvedVerboseLevel: "off" as const,
+          resolvedReasoningLevel: "off" as const,
+          resolveDefaultThinkingLevel: async () => undefined,
+          isGroup: false,
+          defaultGroupActivation: () => "mention" as const,
+        };
+
+        const codexText = await buildStatusText({
+          cfg: {
+            ...baseCfg,
+            agents: {
+              defaults: {
+                agentRuntime: { id: "codex" },
               },
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
+            },
+          },
+          ...commonParams,
+        });
+        const implicitCodexText = await buildStatusText({
+          cfg: baseCfg,
+          ...commonParams,
         });
 
-        try {
-          const commonParams = {
-            sessionEntry: {
-              sessionId: "sess-status-codex-oauth",
-              updatedAt: 0,
-            },
-            sessionKey: "agent:main:main",
-            parentSessionKey: "agent:main:main",
-            sessionScope: "per-sender" as const,
-            statusChannel: "mobilechat",
-            provider: "openai",
-            model: "gpt-5.5",
-            contextTokens: 32_000,
-            resolvedFastMode: false,
-            resolvedVerboseLevel: "off" as const,
-            resolvedReasoningLevel: "off" as const,
-            resolveDefaultThinkingLevel: async () => undefined,
-            isGroup: false,
-            defaultGroupActivation: () => "mention" as const,
-          };
-
-          const codexText = await buildStatusText({
-            cfg: {
-              ...baseCfg,
-              agents: {
-                defaults: {
-                  agentRuntime: { id: "codex" },
-                },
-              },
-            },
-            ...commonParams,
-          });
-          const implicitCodexText = await buildStatusText({
-            cfg: baseCfg,
-            ...commonParams,
-          });
-
-          const normalizedCodex = normalizeTestText(codexText);
-          const normalizedImplicitCodex = normalizeTestText(implicitCodexText);
-          expect(normalizedCodex).toContain("Model: openai/gpt-5.5");
-          expect(normalizedCodex).toContain("oauth (openai-codex:status)");
-          expect(normalizedCodex).toContain("openai-codex:status");
-          expect(normalizedCodex).toContain("Usage: 5h 91% left");
-          expect(normalizedCodex).toContain("Week 70% left");
-          expect(normalizedImplicitCodex).toContain("Model: openai/gpt-5.5");
-          expect(normalizedImplicitCodex).toContain("oauth (openai-codex:status)");
-          expect(normalizedImplicitCodex).toContain("Runtime: OpenAI Codex");
-          expect(normalizedImplicitCodex).toContain("Usage: 5h 91% left");
-          expect(usageFetch).toHaveBeenCalled();
-        } finally {
-          usageFetch.mockRestore();
-        }
+        const normalizedCodex = normalizeTestText(codexText);
+        const normalizedImplicitCodex = normalizeTestText(implicitCodexText);
+        expect(normalizedCodex).toContain("Model: openai/gpt-5.5");
+        expect(normalizedCodex).toContain("oauth (openai-codex:status)");
+        expect(normalizedCodex).toContain("openai-codex:status");
+        expect(normalizedCodex).toContain("Usage: Week 77% left");
+        expect(normalizedImplicitCodex).toContain("Model: openai/gpt-5.5");
+        expect(normalizedImplicitCodex).toContain("oauth (openai-codex:status)");
+        expect(normalizedImplicitCodex).toContain("Runtime: OpenAI Codex");
+        expect(normalizedImplicitCodex).toContain("Usage: Week 77% left");
+        expect(usageMocks.loadProviderUsageSummary).toHaveBeenCalledTimes(2);
+        expect(usageMocks.loadProviderUsageSummary).toHaveBeenCalledWith(
+          expect.objectContaining({
+            providers: ["openai-codex"],
+            agentDir: expectedAgentDir,
+          }),
+        );
       },
       {
         env: {
@@ -705,6 +733,17 @@ describe("buildStatusReply subagent summary", () => {
           }),
           "utf8",
         );
+        usageMocks.loadProviderUsageSummary.mockResolvedValue({
+          updatedAt: 0,
+          providers: [
+            {
+              provider: "anthropic",
+              displayName: "Claude",
+              windows: [{ label: "weekly", usedPercent: 34 }],
+            },
+          ],
+        });
+        usageMocks.formatUsageWindowSummary.mockReturnValue("Week 66% left");
 
         const text = await buildStatusText({
           cfg: {
@@ -738,6 +777,12 @@ describe("buildStatusReply subagent summary", () => {
         const normalized = normalizeTestText(text);
         expect(normalized).toContain("Model: anthropic/claude-opus-4-7");
         expect(normalized).toContain("oauth (claude-cli)");
+        expect(normalized).toContain("Usage: Week 66% left");
+        expect(usageMocks.loadProviderUsageSummary).toHaveBeenCalledWith(
+          expect.objectContaining({
+            providers: ["anthropic"],
+          }),
+        );
       },
       {
         env: {
