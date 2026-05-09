@@ -1295,6 +1295,36 @@ describe("runEmbeddedAttempt context engine mid-turn precheck integration", () =
     );
   });
 
+  it("uses the context-engine loop checkpoint for final afterTurn", async () => {
+    const afterTurn = vi.fn(async () => {});
+    hoisted.installContextEngineLoopHookMock.mockImplementation((...args: unknown[]) => {
+      const params = args[0] as { onAfterTurnCheckpoint?: (messageCount: number) => void };
+      params.onAfterTurnCheckpoint?.(2);
+      return () => {};
+    });
+
+    await createContextEngineAttemptRunner({
+      contextEngine: {
+        ...createContextEngineBootstrapAndAssemble(),
+        afterTurn,
+        info: { ownsCompaction: true },
+      },
+      sessionKey,
+      tempPaths,
+      sessionMessages: [seedMessage],
+      sessionPrompt: async (session) => {
+        session.messages = [...session.messages, doneMessage];
+      },
+    });
+
+    expect(afterTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        messages: expect.arrayContaining([expect.objectContaining({ content: "done" })]),
+        prePromptMessageCount: 2,
+      }),
+    );
+  });
+
   it("recovers when Pi persists the mid-turn precheck as an assistant error", async () => {
     hoisted.installToolResultContextGuardMock.mockImplementation((...args: unknown[]) => {
       const params = args[0] as ToolResultGuardInstallParams;
