@@ -88,6 +88,43 @@ describe("buildEmbeddedRunPayloads tool-error warnings", () => {
     expectSinglePayloadText(payloads, "Fixed.");
   });
 
+  it("uses only the latest accumulated assistant text for non-segmented final delivery", () => {
+    const payloads = buildPayloads({
+      assistantTexts: [
+        "Background task update: Context engine turn maintenance is still running.",
+        "The answer is ready.",
+      ],
+    });
+
+    expectSinglePayloadText(payloads, "The answer is ready.");
+  });
+
+  it("preserves accumulated assistant text segments when segment delivery is explicit", () => {
+    const payloads = buildPayloads({
+      assistantTexts: ["First paragraph.", "Second paragraph."],
+      preserveAssistantTextSegments: true,
+    });
+
+    expect(payloads.map((payload) => payload.text)).toEqual([
+      "First paragraph.",
+      "Second paragraph.",
+    ]);
+  });
+
+  it("preserves individual assistant texts that carry media directives", () => {
+    const payloads = buildPayloads({
+      assistantTexts: ["MEDIA:/tmp/first.png\nFirst image", "Second note."],
+    });
+
+    expect(payloads).toHaveLength(2);
+    expect(payloads[0]).toMatchObject({
+      text: "First image",
+      mediaUrl: "/tmp/first.png",
+      mediaUrls: ["/tmp/first.png"],
+    });
+    expect(payloads[1]?.text).toBe("Second note.");
+  });
+
   it("suppresses exec tool errors when verbose mode is off", () => {
     expectNoPayloads({
       lastToolError: { toolName: "exec", error: "command failed" },
