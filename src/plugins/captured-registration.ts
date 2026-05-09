@@ -110,6 +110,7 @@ export function createCapturedPluginRegistration(params?: {
   const runtimeLifecycles: PluginRuntimeLifecycleRegistration[] = [];
   const agentEventSubscriptions: PluginAgentEventSubscriptionRegistration[] = [];
   const sessionSchedulerJobs: PluginSessionSchedulerJobRegistration[] = [];
+  let capturedSessionTurnCount = 0;
   const tools: AnyAgentTool[] = [];
   const modelCatalogProviders: UnifiedModelCatalogProviderPlugin[] = [];
   const pluginId = params?.id ?? "captured-plugin-registration";
@@ -274,11 +275,21 @@ export function createCapturedPluginRegistration(params?: {
           sessionSchedulerJobs.push(job);
           return {
             id: job.id,
-            pluginId: "captured-plugin-registration",
+            pluginId,
             sessionKey: job.sessionKey,
             kind: job.kind,
           };
         },
+        scheduleSessionTurn: async (schedule) => {
+          capturedSessionTurnCount += 1;
+          return {
+            id: `captured-session-turn-${capturedSessionTurnCount}`,
+            pluginId,
+            sessionKey: schedule.sessionKey,
+            kind: "session-turn",
+          };
+        },
+        unscheduleSessionTurnsByTag: async () => ({ removed: 0, failed: 0 }),
         registerTool(tool) {
           if (typeof tool !== "function") {
             tools.push(tool);
@@ -289,10 +300,12 @@ export function createCapturedPluginRegistration(params?: {
   };
 }
 
-export function capturePluginRegistration(params: {
-  register(api: OpenClawPluginApi): void;
-}): CapturedPluginRegistration {
-  const captured = createCapturedPluginRegistration();
+export function capturePluginRegistration(
+  params: NonNullable<Parameters<typeof createCapturedPluginRegistration>[0]> & {
+    register(api: OpenClawPluginApi): void;
+  },
+): CapturedPluginRegistration {
+  const captured = createCapturedPluginRegistration(params);
   params.register(captured.api);
   return captured;
 }
