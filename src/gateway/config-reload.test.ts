@@ -26,6 +26,8 @@ import {
   resolveGatewayReloadSettings,
   shouldInvalidateSkillsSnapshotForPaths,
   startGatewayConfigReloader,
+  type GatewayConfigReloadContext,
+  type GatewayReloadPlan,
 } from "./config-reload.js";
 
 describe("diffConfigPaths", () => {
@@ -589,7 +591,13 @@ function createReloaderHarness(
 ) {
   const watcher = createWatcherMock();
   vi.spyOn(chokidar, "watch").mockReturnValue(watcher as unknown as never);
-  const onHotReload = vi.fn(async () => {});
+  const onHotReload = vi.fn(
+    async (
+      _plan: GatewayReloadPlan,
+      _nextConfig: OpenClawConfig,
+      _context: GatewayConfigReloadContext,
+    ) => {},
+  );
   const onRestart = vi.fn();
   let writeListener: ((event: ConfigWriteNotification) => void) | null = null;
   const subscribeToWrites = vi.fn((listener: (event: ConfigWriteNotification) => void) => {
@@ -667,6 +675,46 @@ describe("startGatewayConfigReloader", () => {
     expect(log.warn).not.toHaveBeenCalledWith("config reload skipped (config file not found)");
 
     await reloader.stop();
+  });
+
+  it("aborts and drains an in-flight hot reload during stop", async () => {
+    const nextConfig = {
+      gateway: { reload: { debounceMs: 0 } },
+      hooks: { enabled: true },
+    };
+    const readSnapshot = vi.fn<() => Promise<ConfigFileSnapshot>>().mockResolvedValueOnce(
+      makeSnapshot({
+        config: nextConfig,
+        hash: "reload-stop-1",
+      }),
+    );
+    const { watcher, onHotReload, reloader } = createReloaderHarness(readSnapshot);
+    let abortSeen = false;
+    onHotReload.mockImplementationOnce(
+      async (_plan, _nextConfig, context) =>
+        await new Promise<void>((resolve) => {
+          context.signal.addEventListener(
+            "abort",
+            () => {
+              abortSeen = true;
+              resolve();
+            },
+            { once: true },
+          );
+        }),
+    );
+
+    watcher.emit("change");
+    vi.advanceTimersByTime(0);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(onHotReload).toHaveBeenCalledTimes(1);
+    const stopPromise = reloader.stop();
+    await stopPromise;
+
+    expect(abortSeen).toBe(true);
   });
 
   it("caps missing-file retries and skips reload after retry budget is exhausted", async () => {
@@ -1274,6 +1322,10 @@ describe("startGatewayConfigReloader", () => {
         hotReasons: ["plugins.entries.telegram.enabled"],
       }),
       nextConfig,
+      expect.objectContaining({
+        signal: expect.any(AbortSignal),
+        isStopped: expect.any(Function),
+      }),
     );
 
     await harness.reloader.stop();
