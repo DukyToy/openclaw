@@ -4,6 +4,10 @@ Docs: https://docs.openclaw.ai
 
 ## Unreleased
 
+### Fixes
+
+- Slack/ACP: add configured ACP binding support for Slack channels and DMs so `bindings[].type="acp"` can compile against Slack peer ids, route inbound messages through configured bindings when no runtime binding exists, and drop unavailable configured targets instead of falling back to `main`. (#73101) Thanks @Raasl.
+
 ### Changes
 
 ### Fixes
