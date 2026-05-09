@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 let buildAttemptSystemPrompt: typeof import("./attempt-system-prompt.js").buildAttemptSystemPrompt;
@@ -7,6 +8,10 @@ beforeEach(async () => {
   vi.doUnmock("../system-prompt.js");
   ({ buildAttemptSystemPrompt } = await import("./attempt-system-prompt.js"));
 });
+=======
+import { describe, expect, it } from "vitest";
+import { buildAttemptSystemPrompt } from "./attempt-system-prompt.js";
+>>>>>>> e84d4b27 (feat: add gateway stall diagnostics)
 
 const baseProviderTransform = {
   provider: "openai",
@@ -68,6 +73,7 @@ describe("buildAttemptSystemPrompt", () => {
     expect(result.systemPrompt).not.toContain("USER.md");
   });
 
+<<<<<<< HEAD
   it("preserves runtime extra system prompt context when a system prompt override is configured", () => {
     const result = buildAttemptSystemPrompt({
       isRawModelRun: false,
@@ -98,6 +104,39 @@ describe("buildAttemptSystemPrompt", () => {
     expect(result.systemPrompt).toContain("Custom override prompt.");
     expect(result.systemPrompt).toContain("## Subagent Context");
     expect(result.systemPrompt).toContain("RUN_MODE_TASK_77950");
+  });
+
+=======
+>>>>>>> e84d4b27 (feat: add gateway stall diagnostics)
+  it("uses Group Chat Context header for non-minimal promptMode under systemPromptOverride", () => {
+    const result = buildAttemptSystemPrompt({
+      isRawModelRun: false,
+      systemPromptOverrideText: "Custom override prompt.",
+      transformProviderSystemPrompt,
+      embeddedSystemPrompt: {
+        workspaceDir: "/tmp/openclaw",
+        reasoningTagHint: false,
+        runtimeInfo: {
+          host: "test-host",
+          os: "Darwin",
+          arch: "arm64",
+          node: "v22.0.0",
+          model: "openai/gpt-5.5",
+        },
+        tools: [],
+        modelAliasLines: [],
+        userTimezone: "UTC",
+        promptMode: "full",
+        extraSystemPrompt: "Group chat hint: be concise.",
+        bootstrapMode: "full",
+        contextFiles: [],
+      },
+      providerTransform: baseProviderTransform,
+    });
+
+    expect(result.systemPrompt).toContain("Custom override prompt.");
+    expect(result.systemPrompt).toContain("## Group Chat Context");
+    expect(result.systemPrompt).toContain("Group chat hint: be concise.");
   });
 
   it("omits system prompts for raw model probes", () => {
