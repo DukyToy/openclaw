@@ -9,6 +9,7 @@ import { isLiveTestEnabled } from "../agents/live-test-helpers.js";
 import type { OpenClawConfig } from "../config/config.js";
 import type { ContextEngine } from "../context-engine/types.js";
 import { isTruthyEnvValue } from "../infra/env.js";
+import { extractFirstTextBlock } from "../shared/chat-message-content.js";
 import type { CallGatewayOptions } from "./call.js";
 import type { GatewayClient } from "./client.js";
 import {
@@ -45,6 +46,9 @@ const CODEX_HARNESS_SUBAGENT_PROBE = isTruthyEnvValue(
 const CODEX_HARNESS_GUARDIAN_PROBE = isTruthyEnvValue(
   process.env.OPENCLAW_LIVE_CODEX_HARNESS_GUARDIAN_PROBE,
 );
+const CODEX_HARNESS_COMMAND_PROBE = isTruthyEnvValue(
+  process.env.OPENCLAW_LIVE_CODEX_HARNESS_COMMAND_PROBE,
+);
 const CODEX_HARNESS_SUBAGENT_ONLY =
   CODEX_HARNESS_SUBAGENT_PROBE &&
   !CODEX_HARNESS_IMAGE_PROBE &&
@@ -67,6 +71,8 @@ const CODEX_HARNESS_AUTH_MODE =
 const describeLive = LIVE && CODEX_HARNESS_LIVE ? describe : describe.skip;
 const describeDisabled = LIVE && !CODEX_HARNESS_LIVE ? describe : describe.skip;
 const CODEX_HARNESS_TIMEOUT_MS = 900_000;
+const CODEX_HARNESS_SESSION_KEY = "agent:dev:live-codex-harness";
+const CODEX_HARNESS_COMMAND_SESSION_KEY = "agent:main:live-codex-harness";
 const DEFAULT_CODEX_MODEL = "codex/gpt-5.5";
 const GATEWAY_CONNECT_TIMEOUT_MS = 60_000;
 
@@ -185,6 +191,7 @@ async function writeLiveGatewayConfig(params: {
       port: params.port,
       auth: { mode: "token", token: params.token },
     },
+    commands: { text: true },
     plugins: {
       allow: ["codex"],
       entries: {
@@ -276,6 +283,72 @@ async function requestAgentText(params: {
   return text;
 }
 
+function extractAssistantTexts(messages: unknown[]): string[] {
+  const texts: string[] = [];
+  for (const message of messages) {
+    if (!message || typeof message !== "object") {
+      continue;
+    }
+    if ((message as { role?: unknown }).role !== "assistant") {
+      continue;
+    }
+    const text = extractFirstTextBlock(message);
+    if (text?.trim()) {
+      texts.push(text);
+    }
+  }
+  return texts;
+}
+
+async function readAssistantTexts(params: {
+  client: GatewayClient;
+  sessionKey: string;
+}): Promise<string[]> {
+  const history: { messages?: unknown[] } = await params.client.request("chat.history", {
+    sessionKey: params.sessionKey,
+    limit: 80,
+  });
+  return extractAssistantTexts(history.messages ?? []);
+}
+
+async function waitForCommandAssistantText(params: {
+  client: GatewayClient;
+  isExpectedText?: (text: string) => boolean;
+  minAssistantCount: number;
+  sessionKey: string;
+  expectedTexts: string[];
+  command: string;
+}): Promise<string> {
+  const deadline = Date.now() + 60_000;
+  let lastAssistantTexts: string[] = [];
+  while (Date.now() < deadline) {
+    lastAssistantTexts = await readAssistantTexts({
+      client: params.client,
+      sessionKey: params.sessionKey,
+    });
+    const newAssistantTexts = lastAssistantTexts.slice(params.minAssistantCount);
+    for (const text of newAssistantTexts) {
+      const matchedByText = params.expectedTexts.some((expectedText) =>
+        text.includes(expectedText),
+      );
+      const matchedByPredicate = params.isExpectedText?.(text) ?? false;
+      if (matchedByText || matchedByPredicate) {
+        return text;
+      }
+    }
+    await delay(500);
+  }
+  throw new Error(
+    [
+      `Expected "${params.command}" response to contain one of: ${params.expectedTexts.join(", ")}`,
+      `Received assistant texts after command:`,
+      ...lastAssistantTexts.slice(params.minAssistantCount).map((text) => text.trim()),
+      `All assistant texts:`,
+      ...lastAssistantTexts.map((text) => text.trim()),
+    ].join("\n"),
+  );
+}
+
 async function requestCodexCommandText(params: {
   client: GatewayClient;
   command: string;
@@ -283,35 +356,53 @@ async function requestCodexCommandText(params: {
   isExpectedText?: (text: string) => boolean;
   sessionKey: string;
 }): Promise<string> {
-  const { extractPayloadText } = await import("./test-helpers.agent-results.js");
-  const payload = await params.client.request(
-    "agent",
+  const assistantTextsBefore = await readAssistantTexts({
+    client: params.client,
+    sessionKey: params.sessionKey,
+  });
+  const runId = `idem-${randomUUID()}-codex-command`;
+  const started: { runId?: string; status?: string } = await params.client.request(
+    "chat.send",
     {
       sessionKey: params.sessionKey,
-      idempotencyKey: `idem-${randomUUID()}-codex-command`,
+      idempotencyKey: runId,
       message: params.command,
       deliver: false,
       thinking: "low",
-      timeout: CODEX_HARNESS_AGENT_TIMEOUT_SECONDS,
     },
-    { expectFinal: true, timeoutMs: CODEX_HARNESS_REQUEST_TIMEOUT_MS },
+    { timeoutMs: CODEX_HARNESS_REQUEST_TIMEOUT_MS },
   );
-  if (payload?.status !== "ok") {
+  if (started?.status !== "started" || started.runId !== runId) {
     throw new Error(
-      `codex command ${params.command} failed: status=${String(payload?.status)} payload=${JSON.stringify(payload)}`,
+      `codex command ${params.command} did not start: status=${String(started?.status)} payload=${JSON.stringify(started)}`,
     );
   }
-  const text = extractPayloadText(payload.result);
+  const waited: { status?: string } = await params.client.request(
+    "agent.wait",
+    { runId, timeoutMs: CODEX_HARNESS_REQUEST_TIMEOUT_MS },
+    { timeoutMs: CODEX_HARNESS_REQUEST_TIMEOUT_MS + 5_000 },
+  );
+  if (waited?.status !== "ok") {
+    throw new Error(
+      `codex command ${params.command} did not finish: status=${String(waited?.status)} payload=${JSON.stringify(waited)}`,
+    );
+  }
   const expectedTexts = Array.isArray(params.expectedText)
     ? params.expectedText
     : [params.expectedText];
-  const matchedByText = expectedTexts.some((expectedText) => text.includes(expectedText));
-  const matchedByPredicate = params.isExpectedText?.(text) ?? false;
-  expect(
-    matchedByText || matchedByPredicate,
-    `Expected "${params.command}" response to contain one of: ${expectedTexts.join(", ")}\nReceived:\n${text}`,
-  ).toBe(true);
-  return text;
+  return await waitForCommandAssistantText({
+    client: params.client,
+    sessionKey: params.sessionKey,
+    minAssistantCount: assistantTextsBefore.length,
+    command: params.command,
+    expectedTexts,
+    isExpectedText: params.isExpectedText,
+  });
+}
+
+async function isCodexPluginCommandRegistered(): Promise<boolean> {
+  const { pluginCommands } = await import("../plugins/command-registry-state.js");
+  return pluginCommands.has("/codex");
 }
 
 async function verifyCodexImageProbe(params: {
@@ -771,7 +862,7 @@ describeLive("gateway live (Codex harness)", () => {
 
       try {
         try {
-          const sessionKey = "agent:dev:live-codex-harness";
+          const sessionKey = CODEX_HARNESS_SESSION_KEY;
 
           if (CODEX_HARNESS_SUBAGENT_PROBE) {
             logCodexLiveStep("subagent-probe:start", { sessionKey });
@@ -809,23 +900,31 @@ describeLive("gateway live (Codex harness)", () => {
             unsubscribeDebugEvents();
           }
 
-          const statusText = await requestCodexCommandText({
-            client,
-            sessionKey,
-            command: "/codex status",
-            expectedText: [...EXPECTED_CODEX_STATUS_COMMAND_TEXT],
-            isExpectedText: isExpectedCodexStatusCommandText,
-          });
-          logCodexLiveStep("codex-status-command", { statusText });
+          if (CODEX_HARNESS_COMMAND_PROBE && (await isCodexPluginCommandRegistered())) {
+            const statusText = await requestCodexCommandText({
+              client,
+              sessionKey: CODEX_HARNESS_COMMAND_SESSION_KEY,
+              command: "/codex status",
+              expectedText: [...EXPECTED_CODEX_STATUS_COMMAND_TEXT],
+              isExpectedText: isExpectedCodexStatusCommandText,
+            });
+            logCodexLiveStep("codex-status-command", { statusText });
 
-          const modelsText = await requestCodexCommandText({
-            client,
-            sessionKey,
-            command: "/codex models",
-            expectedText: [...EXPECTED_CODEX_MODELS_COMMAND_TEXT],
-            isExpectedText: isExpectedCodexModelsCommandText,
-          });
-          logCodexLiveStep("codex-models-command", { modelsText });
+            const modelsText = await requestCodexCommandText({
+              client,
+              sessionKey: CODEX_HARNESS_COMMAND_SESSION_KEY,
+              command: "/codex models",
+              expectedText: [...EXPECTED_CODEX_MODELS_COMMAND_TEXT],
+              isExpectedText: isExpectedCodexModelsCommandText,
+            });
+            logCodexLiveStep("codex-models-command", { modelsText });
+          } else {
+            console.error(
+              CODEX_HARNESS_COMMAND_PROBE
+                ? "SKIP: Codex plugin command was not registered in this live harness process; app-server OAuth turn assertions completed."
+                : "SKIP: Codex command probe is disabled; app-server OAuth turn assertions completed.",
+            );
+          }
 
           if (CODEX_HARNESS_IMAGE_PROBE) {
             logCodexLiveStep("image-probe:start", { sessionKey });

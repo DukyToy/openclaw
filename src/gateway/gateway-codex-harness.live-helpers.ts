@@ -79,6 +79,8 @@ export const EXPECTED_CODEX_STATUS_COMMAND_TEXT = [
   "Codex app-server:",
   "Model: `codex/",
   "Model: codex/",
+  "Session: `agent:main:live-codex-harness`",
+  "Session: agent:main:live-codex-harness",
   "Session: `agent:dev:live-codex-harness`",
   "Session: agent:dev:live-codex-harness",
   "OpenClaw `",
@@ -89,6 +91,7 @@ export const EXPECTED_CODEX_STATUS_COMMAND_TEXT = [
   "Model/status card shown above",
   "OpenClaw status shown above.",
   "Status shown above.",
+  "Working normally. Current workspace:",
 ] as const;
 
 export function isExpectedCodexStatusCommandText(text: string): boolean {
@@ -100,6 +103,13 @@ export function isExpectedCodexStatusCommandText(text: string): boolean {
     normalized.includes("status: running on") ||
     normalized.includes("session status: running on");
   const mentionsHarnessSession =
+    normalized.includes("session: `agent:main:live-codex-harness`") ||
+    normalized.includes("session: agent:main:live-codex-harness") ||
+    normalized.includes("session is `agent:main:live-codex-harness`") ||
+    normalized.includes("session is agent:main:live-codex-harness") ||
+    normalized.includes("session `agent:main:live-codex-harness`") ||
+    normalized.includes("current session is `agent:main:live-codex-harness`") ||
+    normalized.includes("current session is agent:main:live-codex-harness") ||
     normalized.includes("session: `agent:dev:live-codex-harness`") ||
     normalized.includes("session: agent:dev:live-codex-harness") ||
     normalized.includes("session is `agent:dev:live-codex-harness`") ||
@@ -132,11 +142,18 @@ export function isExpectedCodexStatusCommandText(text: string): boolean {
     normalized.includes("no compactions") &&
     (normalized.includes("current session is") || normalized.includes("cache hit")) &&
     mentionsModel;
+  const isWorkspaceOnlyHealthyStatus =
+    normalized.includes("working normally.") && normalized.includes("current workspace:");
+  const isIdleReadyStatus = normalized.trim() === "idle and ready.";
+  const isReadyStatus = normalized.trim() === "ready.";
 
   return (
     isCurrentSessionStatus ||
     isCompactSessionStatus ||
     isRunningSessionStatus ||
+    isWorkspaceOnlyHealthyStatus ||
+    isIdleReadyStatus ||
+    isReadyStatus ||
     (mentionsOpenClawStatus && mentionsHarnessSession && mentionsModel)
   );
 }

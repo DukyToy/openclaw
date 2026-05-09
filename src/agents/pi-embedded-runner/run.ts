@@ -30,7 +30,6 @@ import {
 } from "../agent-scope.js";
 import {
   type AuthProfileFailureReason,
-  type AuthProfileStore,
   markAuthProfileFailure,
   resolveAuthProfileEligibility,
   markAuthProfileGood,
@@ -55,6 +54,7 @@ import { shouldSwitchToLiveModel, clearLiveModelSwitchPending } from "../live-mo
 import {
   applyAuthHeaderOverride,
   applyLocalNoAuthHeaderOverride,
+  ensureAuthProfileStore,
   ensureAuthProfileStoreWithoutExternalProfiles,
   type ResolvedProviderAuth,
   resolveAuthProfileOrder,
@@ -251,13 +251,6 @@ function hasCompletedModelProgressForIdleBreaker(attempt: EmbeddedRunAttemptForR
     hasMessagingToolDeliveryEvidence(attempt) ||
     attempt.itemLifecycle.completedCount > 0
   );
-}
-
-function createEmptyAuthProfileStore(): AuthProfileStore {
-  return {
-    version: 1,
-    profiles: {},
-  };
 }
 
 function buildTraceToolSummary(params: {
@@ -569,7 +562,11 @@ export async function runEmbeddedPiAgent(
       startupStages.mark("model-resolution");
 
       const authStore = pluginHarnessOwnsTransport
-        ? createEmptyAuthProfileStore()
+        ? ensureAuthProfileStore(agentDir, {
+            allowKeychainPrompt: false,
+            config: params.config,
+            externalCliProviderIds: [provider, agentHarness.id],
+          })
         : ensureAuthProfileStoreWithoutExternalProfiles(agentDir, {
             allowKeychainPrompt: false,
           });
@@ -593,12 +590,9 @@ export async function runEmbeddedPiAgent(
         if (!harnessAuthProvider) {
           return undefined;
         }
-        const harnessAuthStore = ensureAuthProfileStoreWithoutExternalProfiles(agentDir, {
-          allowKeychainPrompt: false,
-        });
         return resolveAuthProfileOrder({
           cfg: params.config,
-          store: harnessAuthStore,
+          store: authStore,
           provider: harnessAuthProvider,
         })[0]?.trim();
       };
