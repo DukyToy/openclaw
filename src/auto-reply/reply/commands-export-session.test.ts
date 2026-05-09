@@ -20,18 +20,19 @@ const hoisted = await vi.hoisted(async () => {
     mkdirMock: vi.fn(async (_filePath: string, _options?: { recursive?: boolean }) => undefined),
     accessMock: vi.fn(async (_filePath: string) => undefined),
     pathExistsMock: vi.fn(async (_filePath: string) => true),
+    hasSqliteSessionTranscriptEventsMock: vi.fn(() => false),
+    exportSqliteSessionTranscriptJsonlMock: vi.fn(() => ""),
     exportHtmlTemplateContents: new Map<string, string>(),
   };
 });
 
-vi.mock("../../config/sessions/paths.js", () => ({
-  resolveDefaultSessionStorePath: hoisted.resolveDefaultSessionStorePathMock,
-  resolveSessionFilePath: hoisted.resolveSessionFilePathMock,
-  resolveSessionFilePathOptions: hoisted.resolveSessionFilePathOptionsMock,
-}));
-
 vi.mock("../../config/sessions/store.js", () => ({
-  loadSessionStore: hoisted.loadSessionStoreMock,
+  getSessionEntry: (params: { sessionKey: string }) => hoisted.sessionRowsMock()[params.sessionKey],
+  listSessionEntries: () =>
+    Object.entries(hoisted.sessionRowsMock()).map(([sessionKey, entry]) => ({
+      sessionKey,
+      entry,
+    })),
 }));
 
 vi.mock("./commands-system-prompt.js", () => ({
@@ -40,6 +41,11 @@ vi.mock("./commands-system-prompt.js", () => ({
 
 vi.mock("../../infra/fs-safe.js", () => ({
   pathExists: hoisted.pathExistsMock,
+}));
+
+vi.mock("../../config/sessions/transcript-store.sqlite.js", () => ({
+  hasSqliteSessionTranscriptEvents: hoisted.hasSqliteSessionTranscriptEventsMock,
+  exportSqliteSessionTranscriptJsonl: hoisted.exportSqliteSessionTranscriptJsonlMock,
 }));
 
 vi.mock("node:fs", async () => {
@@ -72,9 +78,6 @@ vi.mock("node:fs/promises", async () => {
     mkdir: hoisted.mkdirMock,
     writeFile: hoisted.writeFileMock,
     readFile: vi.fn(async (filePath: string, encoding?: BufferEncoding) => {
-      if (filePath === "/tmp/target-store/session.jsonl") {
-        return "";
-      }
       for (const [suffix, contents] of hoisted.exportHtmlTemplateContents) {
         if (filePath.endsWith(suffix)) {
           return contents;
@@ -126,6 +129,17 @@ function makeParams(): HandleCommandsParams {
   } as unknown as HandleCommandsParams;
 }
 
+function decodeExportedSessionData(html: unknown): unknown {
+  if (typeof html !== "string") {
+    throw new TypeError("expected export HTML string");
+  }
+  const match = html.match(/<script\s+id="session-data"[^>]*>([^<]*)<\/script>/);
+  if (!match?.[1]) {
+    throw new Error("missing session-data script");
+  }
+  return JSON.parse(Buffer.from(match[1], "base64").toString("utf-8"));
+}
+
 describe("buildExportSessionReply", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -133,12 +147,7 @@ describe("buildExportSessionReply", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    hoisted.resolveDefaultSessionStorePathMock.mockReturnValue("/tmp/target-store/sessions.json");
-    hoisted.resolveSessionFilePathMock.mockReturnValue("/tmp/target-store/session.jsonl");
-    hoisted.resolveSessionFilePathOptionsMock.mockImplementation(
-      (params: { agentId: string; storePath: string }) => params,
-    );
-    hoisted.loadSessionStoreMock.mockReturnValue({
+    hoisted.sessionRowsMock.mockReturnValue({
       "agent:target:session": {
         sessionId: "session-1",
         updatedAt: 1,
@@ -154,21 +163,24 @@ describe("buildExportSessionReply", () => {
     });
     hoisted.accessMock.mockResolvedValue(undefined);
     hoisted.pathExistsMock.mockResolvedValue(true);
+    hoisted.hasSqliteSessionTranscriptEventsMock.mockReturnValue(true);
+    hoisted.exportSqliteSessionTranscriptJsonlMock.mockReturnValue(
+      `${JSON.stringify({ type: "session", id: "session-1" })}\n`,
+    );
     hoisted.exportHtmlTemplateContents.clear();
   });
 
-  it("resolves store and transcript paths from the target session agent", async () => {
+  it("checks SQLite transcript scope from the target session agent", async () => {
     await buildExportSessionReply(makeParams());
 
-    expect(hoisted.resolveDefaultSessionStorePathMock).toHaveBeenCalledWith("target");
-    expect(hoisted.resolveSessionFilePathOptionsMock).toHaveBeenCalledWith({
+    expect(hoisted.hasSqliteSessionTranscriptEventsMock).toHaveBeenCalledWith({
       agentId: "target",
-      storePath: "/tmp/target-store/sessions.json",
+      sessionId: "session-1",
     });
   });
 
-  it("prefers the active command storePath over the default target-agent store", async () => {
-    hoisted.loadSessionStoreMock.mockReturnValue({
+  it("reads the active command session row from SQLite", async () => {
+    hoisted.sessionRowsMock.mockReturnValue({
       "agent:target:session": {
         sessionId: "session-1",
         updatedAt: 1,
@@ -177,21 +189,17 @@ describe("buildExportSessionReply", () => {
 
     await buildExportSessionReply({
       ...makeParams(),
-      storePath: "/tmp/custom-store/sessions.json",
     });
 
-    expect(hoisted.resolveDefaultSessionStorePathMock).not.toHaveBeenCalled();
-    expect(hoisted.loadSessionStoreMock).toHaveBeenCalledWith("/tmp/custom-store/sessions.json", {
-      skipCache: true,
-    });
-    expect(hoisted.resolveSessionFilePathOptionsMock).toHaveBeenCalledWith({
+    expect(hoisted.sessionRowsMock).toHaveBeenCalled();
+    expect(hoisted.hasSqliteSessionTranscriptEventsMock).toHaveBeenCalledWith({
       agentId: "target",
-      storePath: "/tmp/custom-store/sessions.json",
+      sessionId: "session-1",
     });
   });
 
   it("uses the target store entry even when the wrapper sessionEntry is missing", async () => {
-    hoisted.loadSessionStoreMock.mockReturnValue({
+    hoisted.sessionRowsMock.mockReturnValue({
       "agent:target:session": {
         sessionId: "session-from-store",
         updatedAt: 2,
@@ -224,18 +232,51 @@ describe("buildExportSessionReply", () => {
     expect(html).not.toContain("{{MARKED_JS}}");
     expect(html).not.toContain("{{HIGHLIGHT_JS}}");
     expect(html).not.toContain("data-openclaw-export-placeholder");
-    expect(html).toContain(
-      Buffer.from(
-        JSON.stringify({
-          header: null,
-          entries: [],
-          leafId: null,
-          systemPrompt: "system prompt",
-          tools: [],
-        }),
-      ).toString("base64"),
-    );
+    expect(decodeExportedSessionData(html)).toMatchObject({
+      header: { type: "session", id: "session-1" },
+      entries: [],
+      leafId: null,
+      systemPrompt: "system prompt",
+      tools: [],
+    });
     expect(html).toContain('const base64 = document.getElementById("session-data").textContent;');
+  });
+
+  it("exports from scoped SQLite transcript events when the JSONL file is missing", async () => {
+    const { buildExportSessionReply } = await import("./commands-export-session.js");
+    hoisted.pathExistsMock.mockResolvedValue(false);
+    hoisted.hasSqliteSessionTranscriptEventsMock.mockReturnValue(true);
+    hoisted.exportSqliteSessionTranscriptJsonlMock.mockReturnValue(
+      [
+        JSON.stringify({ type: "session", id: "session-1" }),
+        JSON.stringify({
+          type: "message",
+          id: "m1",
+          parentId: null,
+          message: { role: "assistant", content: "sqlite export" },
+        }),
+        "",
+      ].join("\n"),
+    );
+
+    const reply = await buildExportSessionReply(makeParams());
+
+    expect(reply.text).toContain("✅ Session exported!");
+    expect(hoisted.exportSqliteSessionTranscriptJsonlMock).toHaveBeenCalledWith({
+      agentId: "target",
+      sessionId: "session-1",
+    });
+    const html = hoisted.writeFileMock.mock.calls[0]?.[1];
+    expect(typeof html).toBe("string");
+    const sessionData = decodeExportedSessionData(html) as {
+      header?: { type?: string; id?: string };
+      entries?: Array<{ id?: string; message?: { content?: string } }>;
+      leafId?: string;
+    };
+    expect(sessionData.header).toMatchObject({ type: "session", id: "session-1" });
+    expect(sessionData.entries).toHaveLength(1);
+    expect(sessionData.entries?.[0]?.message?.content).toBe("sqlite export");
+    expect(sessionData.leafId).toBe(sessionData.entries?.[0]?.id);
   });
 
   it("suffixes colliding default export filenames instead of overwriting", async () => {

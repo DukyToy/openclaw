@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@mariozechner/pi-agent-core";
+import type { AgentMessage } from "../agents/agent-core-contract.js";
 import type { MemoryCitationsMode } from "../config/types.memory.js";
 import { delegateCompactionToRuntime } from "./delegate.js";
 import type {
@@ -56,7 +56,6 @@ export class LegacyContextEngine implements ContextEngine {
   async afterTurn(_params: {
     sessionId: string;
     sessionKey?: string;
-    sessionFile: string;
     messages: AgentMessage[];
     prePromptMessageCount: number;
     autoCompactionSummary?: string;
@@ -70,7 +69,6 @@ export class LegacyContextEngine implements ContextEngine {
   async compact(params: {
     sessionId: string;
     sessionKey?: string;
-    sessionFile: string;
     tokenBudget?: number;
     force?: boolean;
     currentTokenCount?: number;

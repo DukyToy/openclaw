@@ -1,12 +1,16 @@
-import fs from "node:fs";
-import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import type { Insertable, Selectable } from "kysely";
 import { normalizeConversationText } from "../../acp/conversation-id.js";
 import { normalizeAnyChannelId } from "../../channels/registry.js";
-import { resolveStateDir } from "../../config/paths.js";
-import { loadJsonFile } from "../../infra/json-file.js";
-import { saveJsonFile } from "../../plugin-sdk/json-store.js";
+import { executeSqliteQuerySync, getNodeSqliteKysely } from "../../infra/kysely-sync.js";
 import { getActivePluginChannelRegistryFromState } from "../../plugins/runtime-channel-state.js";
 import { normalizeOptionalLowercaseString } from "../../shared/string-coerce.js";
+import type { DB as OpenClawStateKyselyDatabase } from "../../state/openclaw-state-db.generated.js";
+import {
+  type OpenClawStateDatabaseOptions,
+  openOpenClawStateDatabase,
+  runOpenClawStateWriteTransaction,
+} from "../../state/openclaw-state-db.js";
 import { normalizeConversationRef } from "./session-binding-normalization.js";
 import type {
   ConversationRef,
@@ -16,12 +20,14 @@ import type {
   SessionBindingUnbindInput,
 } from "./session-binding.types.js";
 
-type PersistedCurrentConversationBindingsFile = {
-  version: 1;
-  bindings: SessionBindingRecord[];
-};
+type CurrentConversationBindingsTable =
+  OpenClawStateKyselyDatabase["current_conversation_bindings"];
+type CurrentConversationBindingRow = Selectable<CurrentConversationBindingsTable>;
+type CurrentConversationBindingsDatabase = Pick<
+  OpenClawStateKyselyDatabase,
+  "current_conversation_bindings"
+>;
 
-const CURRENT_BINDINGS_FILE_VERSION = 1;
 const CURRENT_BINDINGS_ID_PREFIX = "generic:";
 
 let bindingsLoaded = false;
@@ -41,24 +47,140 @@ function buildBindingId(ref: ConversationRef): string {
   return `${CURRENT_BINDINGS_ID_PREFIX}${buildConversationKey(ref)}`;
 }
 
-function resolveBindingsFilePath(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(resolveStateDir(env), "bindings", "current-conversations.json");
-}
-
 function isBindingExpired(record: SessionBindingRecord, now = Date.now()): boolean {
   return typeof record.expiresAt === "number" && Number.isFinite(record.expiresAt)
     ? record.expiresAt <= now
     : false;
 }
 
-function toPersistedFile(): PersistedCurrentConversationBindingsFile {
-  const bindings = [...bindingsByConversationKey.values()]
-    .filter((record) => !isBindingExpired(record))
-    .toSorted((a, b) => a.bindingId.localeCompare(b.bindingId));
+function sqliteOptionsForEnv(env: NodeJS.ProcessEnv = process.env): OpenClawStateDatabaseOptions {
   return {
-    version: CURRENT_BINDINGS_FILE_VERSION,
-    bindings,
+    env,
   };
+}
+
+function getCurrentConversationBindingsKysely(db: DatabaseSync) {
+  return getNodeSqliteKysely<CurrentConversationBindingsDatabase>(db);
+}
+
+function serializeJson(value: unknown): string | null {
+  return value == null ? null : JSON.stringify(value);
+}
+
+function parseJsonRecord(raw: string | null): Record<string, unknown> | undefined {
+  if (!raw?.trim()) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeNumber(value: number | bigint | null): number | undefined {
+  if (typeof value === "bigint") {
+    return Number(value);
+  }
+  return typeof value === "number" ? value : undefined;
+}
+
+function recordToRow(record: SessionBindingRecord): Insertable<CurrentConversationBindingsTable> {
+  const conversation = normalizeConversationRef(record.conversation);
+  const bindingKey = buildConversationKey(conversation);
+  const bindingId = buildBindingId(conversation);
+  const normalized: SessionBindingRecord = {
+    ...record,
+    bindingId,
+    conversation,
+    targetSessionKey: record.targetSessionKey.trim(),
+  };
+  return {
+    binding_key: bindingKey,
+    binding_id: bindingId,
+    channel: conversation.channel,
+    account_id: conversation.accountId,
+    parent_conversation_id: conversation.parentConversationId ?? null,
+    conversation_id: conversation.conversationId,
+    target_session_key: normalized.targetSessionKey,
+    target_kind: normalized.targetKind,
+    status: normalized.status,
+    bound_at: normalized.boundAt,
+    expires_at: normalized.expiresAt ?? null,
+    metadata_json: serializeJson(normalized.metadata),
+    record_json: JSON.stringify(normalized),
+    updated_at: Date.now(),
+  };
+}
+
+function rowToRecord(row: CurrentConversationBindingRow): SessionBindingRecord | null {
+  const parsed = parseJsonRecord(row.record_json) ?? {};
+  const conversation = normalizeConversationRef({
+    channel: row.channel,
+    accountId: row.account_id,
+    conversationId: row.conversation_id,
+    ...(row.parent_conversation_id ? { parentConversationId: row.parent_conversation_id } : {}),
+  });
+  const targetSessionKey = row.target_session_key.trim();
+  if (!conversation.channel || !conversation.conversationId || !targetSessionKey) {
+    return null;
+  }
+  return {
+    ...(parsed as Partial<SessionBindingRecord>),
+    bindingId: buildBindingId(conversation),
+    targetSessionKey,
+    targetKind: row.target_kind === "subagent" ? "subagent" : "session",
+    conversation,
+    status:
+      row.status === "ending" || row.status === "ended" || row.status === "active"
+        ? row.status
+        : "active",
+    boundAt: normalizeNumber(row.bound_at) ?? 0,
+    ...(row.expires_at != null ? { expiresAt: normalizeNumber(row.expires_at) } : {}),
+    metadata: parseJsonRecord(row.metadata_json),
+  };
+}
+
+function upsertBindingRow(record: SessionBindingRecord, env?: NodeJS.ProcessEnv): void {
+  runOpenClawStateWriteTransaction((stateDatabase) => {
+    const db = getCurrentConversationBindingsKysely(stateDatabase.db);
+    executeSqliteQuerySync(
+      stateDatabase.db,
+      db
+        .insertInto("current_conversation_bindings")
+        .values(recordToRow(record))
+        .onConflict((conflict) =>
+          conflict.column("binding_key").doUpdateSet({
+            binding_id: (eb) => eb.ref("excluded.binding_id"),
+            channel: (eb) => eb.ref("excluded.channel"),
+            account_id: (eb) => eb.ref("excluded.account_id"),
+            parent_conversation_id: (eb) => eb.ref("excluded.parent_conversation_id"),
+            conversation_id: (eb) => eb.ref("excluded.conversation_id"),
+            target_session_key: (eb) => eb.ref("excluded.target_session_key"),
+            target_kind: (eb) => eb.ref("excluded.target_kind"),
+            status: (eb) => eb.ref("excluded.status"),
+            bound_at: (eb) => eb.ref("excluded.bound_at"),
+            expires_at: (eb) => eb.ref("excluded.expires_at"),
+            metadata_json: (eb) => eb.ref("excluded.metadata_json"),
+            record_json: (eb) => eb.ref("excluded.record_json"),
+            updated_at: (eb) => eb.ref("excluded.updated_at"),
+          }),
+        ),
+    );
+  }, sqliteOptionsForEnv(env));
+}
+
+function deleteBindingRow(key: string, env?: NodeJS.ProcessEnv): void {
+  runOpenClawStateWriteTransaction((stateDatabase) => {
+    const db = getCurrentConversationBindingsKysely(stateDatabase.db);
+    executeSqliteQuerySync(
+      stateDatabase.db,
+      db.deleteFrom("current_conversation_bindings").where("binding_key", "=", key),
+    );
+  }, sqliteOptionsForEnv(env));
 }
 
 function loadBindingsIntoMemory(): void {
@@ -67,12 +189,16 @@ function loadBindingsIntoMemory(): void {
   }
   bindingsLoaded = true;
   bindingsByConversationKey.clear();
-  const parsed = loadJsonFile(resolveBindingsFilePath()) as
-    | PersistedCurrentConversationBindingsFile
-    | undefined;
-  const bindings = parsed?.version === CURRENT_BINDINGS_FILE_VERSION ? parsed.bindings : [];
-  for (const record of bindings ?? []) {
+  const stateDatabase = openOpenClawStateDatabase();
+  const db = getCurrentConversationBindingsKysely(stateDatabase.db);
+  const rows = executeSqliteQuerySync(
+    stateDatabase.db,
+    db.selectFrom("current_conversation_bindings").selectAll().orderBy("updated_at", "asc"),
+  ).rows;
+  for (const row of rows) {
+    const record = rowToRecord(row);
     if (!record?.bindingId || !record?.conversation?.conversationId || isBindingExpired(record)) {
+      deleteBindingRow(row.binding_key);
       continue;
     }
     const conversation = normalizeConversationRef(record.conversation);
@@ -89,8 +215,12 @@ function loadBindingsIntoMemory(): void {
   }
 }
 
-function persistBindingsToDisk(): void {
-  saveJsonFile(resolveBindingsFilePath(), toPersistedFile());
+function persistBinding(record: SessionBindingRecord): void {
+  upsertBindingRow(record);
+}
+
+function deletePersistedBinding(key: string): void {
+  deleteBindingRow(key);
 }
 
 function pruneExpiredBinding(key: string): SessionBindingRecord | null {
@@ -103,7 +233,7 @@ function pruneExpiredBinding(key: string): SessionBindingRecord | null {
     return record;
   }
   bindingsByConversationKey.delete(key);
-  persistBindingsToDisk();
+  deletePersistedBinding(key);
   return null;
 }
 
@@ -181,7 +311,7 @@ export async function bindGenericCurrentConversation(
     },
   };
   bindingsByConversationKey.set(key, record);
-  persistBindingsToDisk();
+  persistBinding(record);
   return record;
 }
 
@@ -223,7 +353,7 @@ export function touchGenericCurrentConversationBinding(bindingId: string, at = D
       lastActivityAt: at,
     },
   });
-  persistBindingsToDisk();
+  persistBinding(bindingsByConversationKey.get(key)!);
 }
 
 export async function unbindGenericCurrentConversationBindings(
@@ -239,7 +369,7 @@ export async function unbindGenericCurrentConversationBindings(
     if (record) {
       bindingsByConversationKey.delete(key);
       removed.push(record);
-      persistBindingsToDisk();
+      deletePersistedBinding(key);
     }
     return removed;
   }
@@ -252,10 +382,8 @@ export async function unbindGenericCurrentConversationBindings(
       continue;
     }
     bindingsByConversationKey.delete(key);
+    deletePersistedBinding(key);
     removed.push(record);
-  }
-  if (removed.length > 0) {
-    persistBindingsToDisk();
   }
   return removed;
 }
@@ -268,13 +396,19 @@ export const __testing = {
     bindingsLoaded = false;
     bindingsByConversationKey.clear();
     if (params?.deletePersistedFile) {
-      const filePath = resolveBindingsFilePath(params.env);
-      try {
-        fs.rmSync(filePath, { force: true });
-      } catch {
-        // ignore test cleanup failures
-      }
+      runOpenClawStateWriteTransaction((stateDatabase) => {
+        const db = getCurrentConversationBindingsKysely(stateDatabase.db);
+        executeSqliteQuerySync(stateDatabase.db, db.deleteFrom("current_conversation_bindings"));
+      }, sqliteOptionsForEnv(params.env));
     }
   },
-  resolveBindingsFilePath,
+  persistBindingForTests(record: SessionBindingRecord, env?: NodeJS.ProcessEnv) {
+    const conversation = normalizeConversationRef(record.conversation);
+    const normalized: SessionBindingRecord = {
+      ...record,
+      bindingId: buildBindingId(conversation),
+      conversation,
+    };
+    upsertBindingRow(normalized, env);
+  },
 };

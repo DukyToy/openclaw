@@ -1,21 +1,22 @@
 import { randomUUID } from "node:crypto";
-import path from "node:path";
+import {
+  loadSqliteSessionTranscriptEvents,
+  replaceSqliteSessionTranscriptEvents,
+} from "../../config/sessions/transcript-store.sqlite.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { normalizeAgentId } from "../../routing/session-key.js";
 import {
   CURRENT_SESSION_VERSION,
   type CompactionEntry,
   type SessionEntry,
   type SessionHeader,
-} from "@mariozechner/pi-coding-agent";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
+  migrateSessionEntries,
+} from "../transcript/session-transcript-contract.js";
+import { TranscriptState } from "../transcript/transcript-state.js";
 import { collectDuplicateUserMessageEntryIdsForCompaction } from "./compaction-duplicate-user-messages.js";
-import {
-  readTranscriptFileState,
-  TranscriptFileState,
-  writeTranscriptFileAtomic,
-} from "./transcript-file-state.js";
 
 type ReadonlySessionManagerForRotation = Pick<
-  TranscriptFileState,
+  TranscriptState,
   "buildSessionContext" | "getBranch" | "getCwd" | "getEntries" | "getHeader"
 >;
 
@@ -23,7 +24,6 @@ export type CompactionTranscriptRotation = {
   rotated: boolean;
   reason?: string;
   sessionId?: string;
-  sessionFile?: string;
   compactionEntryId?: string;
   leafId?: string;
   entriesWritten?: number;
@@ -35,12 +35,14 @@ export function shouldRotateCompactionTranscript(config?: OpenClawConfig): boole
 
 export async function rotateTranscriptAfterCompaction(params: {
   sessionManager: ReadonlySessionManagerForRotation;
-  sessionFile: string;
+  agentId: string;
+  sessionId: string;
   now?: () => Date;
 }): Promise<CompactionTranscriptRotation> {
-  const sessionFile = params.sessionFile.trim();
-  if (!sessionFile) {
-    return { rotated: false, reason: "missing session file" };
+  const agentId = normalizeAgentId(params.agentId);
+  const sourceSessionId = params.sessionId.trim();
+  if (!sourceSessionId) {
+    return { rotated: false, reason: "missing session id" };
   }
 
   const branch = params.sessionManager.getBranch();
@@ -52,11 +54,6 @@ export async function rotateTranscriptAfterCompaction(params: {
   const compaction = branch[latestCompactionIndex] as CompactionEntry;
   const timestamp = (params.now?.() ?? new Date()).toISOString();
   const sessionId = randomUUID();
-  const successorFile = resolveSuccessorSessionFile({
-    sessionFile,
-    sessionId,
-    timestamp,
-  });
   const successorEntries = buildSuccessorEntries({
     allEntries: params.sessionManager.getEntries(),
     branch,
@@ -71,30 +68,64 @@ export async function rotateTranscriptAfterCompaction(params: {
     sessionId,
     timestamp,
     cwd: params.sessionManager.getCwd(),
-    parentSession: sessionFile,
+    parentSession: formatTranscriptParentReference({ agentId, sessionId: sourceSessionId }),
   });
-  await writeTranscriptFileAtomic(successorFile, [header, ...successorEntries]);
-  new TranscriptFileState({ header, entries: successorEntries }).buildSessionContext();
+  replaceSqliteSessionTranscriptEvents({
+    agentId,
+    sessionId,
+    events: [header, ...successorEntries],
+  });
+  new TranscriptState({ header, entries: successorEntries }).buildSessionContext();
 
   return {
     rotated: true,
     sessionId,
-    sessionFile: successorFile,
     compactionEntryId: compaction.id,
     leafId: successorEntries[successorEntries.length - 1]?.id,
     entriesWritten: successorEntries.length,
   };
 }
 
-export async function rotateTranscriptFileAfterCompaction(params: {
-  sessionFile: string;
+export async function rotateSqliteTranscriptAfterCompaction(params: {
+  agentId: string;
+  sessionId: string;
   now?: () => Date;
 }): Promise<CompactionTranscriptRotation> {
-  const state = await readTranscriptFileState(params.sessionFile);
+  const state = loadTranscriptStateFromSqlite(params);
+  if (!state) {
+    return { rotated: false, reason: "transcript not in SQLite" };
+  }
   return rotateTranscriptAfterCompaction({
     sessionManager: state,
-    sessionFile: params.sessionFile,
+    agentId: params.agentId,
+    sessionId: params.sessionId,
     ...(params.now ? { now: params.now } : {}),
+  });
+}
+
+function loadTranscriptStateFromSqlite(params: {
+  agentId: string;
+  sessionId: string;
+}): TranscriptState | null {
+  const sessionId = params.sessionId.trim();
+  if (!sessionId) {
+    return null;
+  }
+  const agentId = normalizeAgentId(params.agentId);
+  const events = loadSqliteSessionTranscriptEvents({ agentId, sessionId }).map(
+    (entry) => entry.event,
+  );
+  if (events.length === 0) {
+    return null;
+  }
+  const fileEntries = events.filter((event): event is SessionHeader | SessionEntry =>
+    Boolean(event && typeof event === "object"),
+  );
+  migrateSessionEntries(fileEntries);
+  const header = fileEntries.find((entry): entry is SessionHeader => entry.type === "session");
+  return new TranscriptState({
+    header: header ?? null,
+    entries: fileEntries.filter((entry): entry is SessionEntry => entry.type !== "session"),
   });
 }
 
@@ -279,11 +310,6 @@ function buildSuccessorHeader(params: {
   };
 }
 
-function resolveSuccessorSessionFile(params: {
-  sessionFile: string;
-  sessionId: string;
-  timestamp: string;
-}): string {
-  const fileTimestamp = params.timestamp.replace(/[:.]/g, "-");
-  return path.join(path.dirname(params.sessionFile), `${fileTimestamp}_${params.sessionId}.jsonl`);
+function formatTranscriptParentReference(params: { agentId: string; sessionId: string }): string {
+  return `agent-db:${params.agentId}:transcript_events:${params.sessionId}`;
 }

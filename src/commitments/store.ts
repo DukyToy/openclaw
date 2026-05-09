@@ -1,9 +1,13 @@
 import { randomBytes } from "node:crypto";
-import path from "node:path";
 import type { OpenClawConfig } from "../config/config.js";
-import { resolveStateDir } from "../config/paths.js";
-import { expandHomePrefix } from "../infra/home-dir.js";
-import { privateFileStore } from "../infra/private-file-store.js";
+import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
+import type { DB as OpenClawStateKyselyDatabase } from "../state/openclaw-state-db.generated.js";
+import {
+  openOpenClawStateDatabase,
+  runOpenClawStateWriteTransaction,
+  type OpenClawStateDatabaseOptions,
+} from "../state/openclaw-state-db.js";
+import { resolveOpenClawStateSqlitePath } from "../state/openclaw-state-db.paths.js";
 import {
   DEFAULT_COMMITMENT_EXPIRE_AFTER_HOURS,
   DEFAULT_COMMITMENT_MAX_PER_HEARTBEAT,
@@ -26,24 +30,24 @@ type LoadedCommitmentStore = {
   hadLegacySourceText: boolean;
 };
 
-function defaultCommitmentStorePath(): string {
-  return path.join(resolveStateDir(), "commitments", "commitments.json");
-}
-
-export function resolveCommitmentStorePath(storePath?: string): string {
-  const trimmed = storePath?.trim();
-  if (!trimmed) {
-    return defaultCommitmentStorePath();
-  }
-  if (trimmed.startsWith("~")) {
-    return path.resolve(expandHomePrefix(trimmed));
-  }
-  return path.resolve(trimmed);
+export function resolveCommitmentDatabasePath(): string {
+  return resolveOpenClawStateSqlitePath();
 }
 
 function emptyStore(): CommitmentStoreFile {
   return { version: STORE_VERSION, commitments: [] };
 }
+
+function sqliteOptionsForEnv(env: NodeJS.ProcessEnv): OpenClawStateDatabaseOptions {
+  return { env };
+}
+
+type CommitmentRow = {
+  id: string;
+  record_json: string;
+};
+
+type CommitmentsDatabase = Pick<OpenClawStateKyselyDatabase, "commitments">;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -108,52 +112,92 @@ function sanitizeStoreForWrite(store: CommitmentStoreFile): CommitmentStoreFile 
   };
 }
 
-async function loadCommitmentStoreInternal(storePath?: string): Promise<LoadedCommitmentStore> {
-  const resolved = resolveCommitmentStorePath(storePath);
+function coerceCommitmentStore(parsed: unknown): LoadedCommitmentStore {
+  if (!isRecord(parsed) || parsed.version !== STORE_VERSION || !Array.isArray(parsed.commitments)) {
+    return { store: emptyStore(), hadLegacySourceText: false };
+  }
+  let hadLegacySourceText = false;
+  return {
+    store: {
+      version: STORE_VERSION,
+      commitments: parsed.commitments.flatMap((entry) => {
+        hadLegacySourceText ||= hasLegacySourceText(entry);
+        const coerced = coerceCommitment(entry);
+        return coerced ? [coerced] : [];
+      }),
+    },
+    hadLegacySourceText,
+  };
+}
+
+function loadCommitmentStoreFromSqlite(
+  env: NodeJS.ProcessEnv = process.env,
+): LoadedCommitmentStore {
+  const database = openOpenClawStateDatabase(sqliteOptionsForEnv(env));
+  const db = getNodeSqliteKysely<CommitmentsDatabase>(database.db);
+  const rows = executeSqliteQuerySync(
+    database.db,
+    db
+      .selectFrom("commitments")
+      .select(["id", "record_json"])
+      .orderBy("due_earliest_ms", "asc")
+      .orderBy("id", "asc"),
+  ).rows;
+  return coerceCommitmentStore({
+    version: STORE_VERSION,
+    commitments: rows.map((row) => parseCommitmentRow(row)),
+  });
+}
+
+function parseCommitmentRow(row: CommitmentRow): unknown {
   try {
-    const parsed = await privateFileStore(path.dirname(resolved)).readJsonIfExists(
-      path.basename(resolved),
-    );
-    if (
-      !isRecord(parsed) ||
-      parsed.version !== STORE_VERSION ||
-      !Array.isArray(parsed.commitments)
-    ) {
-      return { store: emptyStore(), hadLegacySourceText: false };
-    }
-    let hadLegacySourceText = false;
-    return {
-      store: {
-        version: STORE_VERSION,
-        commitments: parsed.commitments.flatMap((entry) => {
-          hadLegacySourceText ||= hasLegacySourceText(entry);
-          const coerced = coerceCommitment(entry);
-          return coerced ? [coerced] : [];
-        }),
-      },
-      hadLegacySourceText,
-    };
-  } catch (err) {
-    if ((err as { code?: unknown })?.code === "ENOENT") {
-      return { store: emptyStore(), hadLegacySourceText: false };
-    }
-    throw err;
+    return JSON.parse(row.record_json) as unknown;
+  } catch {
+    return undefined;
   }
 }
 
-export async function loadCommitmentStore(storePath?: string): Promise<CommitmentStoreFile> {
-  return (await loadCommitmentStoreInternal(storePath)).store;
+function loadCommitmentStoreInternal(): LoadedCommitmentStore {
+  return loadCommitmentStoreFromSqlite();
+}
+
+export async function loadCommitmentStore(
+  options: { env?: NodeJS.ProcessEnv } = {},
+): Promise<CommitmentStoreFile> {
+  return loadCommitmentStoreFromSqlite(options.env ?? process.env).store;
+}
+
+function replaceCommitmentRows(
+  store: CommitmentStoreFile,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const sanitized = sanitizeStoreForWrite(store);
+  runOpenClawStateWriteTransaction((database) => {
+    const db = getNodeSqliteKysely<CommitmentsDatabase>(database.db);
+    executeSqliteQuerySync(database.db, db.deleteFrom("commitments"));
+    const rows = sanitized.commitments.map((commitment) => ({
+      id: commitment.id,
+      agent_id: commitment.agentId,
+      session_key: commitment.sessionKey,
+      channel: commitment.channel,
+      status: commitment.status,
+      due_earliest_ms: commitment.dueWindow.earliestMs,
+      due_latest_ms: commitment.dueWindow.latestMs,
+      updated_at_ms: commitment.updatedAtMs,
+      record_json: JSON.stringify(commitment),
+    }));
+    if (rows.length === 0) {
+      return;
+    }
+    executeSqliteQuerySync(database.db, db.insertInto("commitments").values(rows));
+  }, sqliteOptionsForEnv(env));
 }
 
 export async function saveCommitmentStore(
-  storePath: string | undefined,
   store: CommitmentStoreFile,
+  options: { env?: NodeJS.ProcessEnv } = {},
 ): Promise<void> {
-  const resolved = resolveCommitmentStorePath(storePath);
-  await privateFileStore(path.dirname(resolved)).writeJson(
-    path.basename(resolved),
-    sanitizeStoreForWrite(store),
-  );
+  replaceCommitmentRows(store, options.env ?? process.env);
 }
 
 function generateCommitmentId(nowMs: number): string {
@@ -244,9 +288,9 @@ function expireStaleCommitmentsInStore(store: CommitmentStoreFile, nowMs: number
 }
 
 async function loadCommitmentStoreWithExpiredMarked(nowMs: number): Promise<CommitmentStoreFile> {
-  const { store, hadLegacySourceText } = await loadCommitmentStoreInternal();
+  const { store, hadLegacySourceText } = loadCommitmentStoreInternal();
   if (expireStaleCommitmentsInStore(store, nowMs) || hadLegacySourceText) {
-    await saveCommitmentStore(undefined, store);
+    await saveCommitmentStore(store);
   }
   return store;
 }
@@ -328,7 +372,7 @@ export async function upsertInferredCommitments(params: {
     store.commitments.push(record);
     created.push(record);
   }
-  await saveCommitmentStore(undefined, store);
+  await saveCommitmentStore(store);
   return created;
 }
 
@@ -456,7 +500,7 @@ export async function markCommitmentsAttempted(params: {
     };
   });
   if (changed) {
-    await saveCommitmentStore(undefined, store);
+    await saveCommitmentStore(store);
   }
 }
 
@@ -488,7 +532,7 @@ export async function markCommitmentsStatus(params: {
     };
   });
   if (changed) {
-    await saveCommitmentStore(undefined, store);
+    await saveCommitmentStore(store);
   }
 }
 

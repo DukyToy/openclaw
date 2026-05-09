@@ -5,16 +5,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HEARTBEAT_TRANSCRIPT_PROMPT } from "../auto-reply/heartbeat.js";
 import type { OpenClawConfig } from "../config/config.js";
 import {
-  resolveStorePath,
-  resolveSessionTranscriptsDirForAgent,
-} from "../config/sessions/paths.js";
+  deleteSessionEntry,
+  listSessionEntries,
+  upsertSessionEntry,
+} from "../config/sessions/store.js";
+import { replaceSqliteSessionTranscriptEvents } from "../config/sessions/transcript-store.sqlite.js";
 import type { SessionEntry } from "../config/sessions/types.js";
+import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
 import {
   clearTuiLastSessionPointers,
+  readTuiLastSessionKey,
+  writeTuiLastSessionKey,
+} from "../tui/tui-last-session.js";
+import {
   moveHeartbeatMainSessionEntry,
   resolveHeartbeatMainSessionRepairCandidate,
 } from "./doctor-heartbeat-main-session-repair.js";
 import { noteStateIntegrity } from "./doctor-state-integrity.js";
+import { resolveLegacySessionTranscriptsDirForAgent } from "./doctor/legacy/session-file-artifacts.js";
 
 vi.mock("../channels/plugins/bundled-ids.js", () => ({
   listBundledChannelIds: () => ["matrix", "whatsapp"],
@@ -55,12 +63,26 @@ function restoreEnv(snapshot: EnvSnapshot) {
   }
 }
 
-function setupSessionState(cfg: OpenClawConfig, env: NodeJS.ProcessEnv, homeDir: string) {
+function setupSessionState(env: NodeJS.ProcessEnv, homeDir: string) {
   const agentId = "main";
-  const sessionsDir = resolveSessionTranscriptsDirForAgent(agentId, env, () => homeDir);
-  const storePath = resolveStorePath(cfg.session?.store, { agentId });
+  const sessionsDir = resolveLegacySessionTranscriptsDirForAgent(agentId, env, () => homeDir);
   fs.mkdirSync(sessionsDir, { recursive: true });
-  fs.mkdirSync(path.dirname(storePath), { recursive: true });
+}
+
+function replaceSessionStoreForTest(store: Record<string, SessionEntry>): void {
+  const agentId = "main";
+  for (const { sessionKey } of listSessionEntries({ agentId })) {
+    deleteSessionEntry({ agentId, sessionKey });
+  }
+  for (const [sessionKey, entry] of Object.entries(store)) {
+    upsertSessionEntry({ agentId, sessionKey, entry });
+  }
+}
+
+function readSessionStoreForTest(): Record<string, SessionEntry> {
+  return Object.fromEntries(
+    listSessionEntries({ agentId: "main" }).map(({ sessionKey, entry }) => [sessionKey, entry]),
+  );
 }
 
 function stateIntegrityText(): string {
@@ -93,19 +115,18 @@ const OAUTH_PROMPT_MATCHER = expect.objectContaining({
 });
 
 async function runStateIntegrity(cfg: OpenClawConfig) {
-  setupSessionState(cfg, process.env, process.env.HOME ?? "");
+  setupSessionState(process.env, process.env.HOME ?? "");
   const confirmRuntimeRepair = vi.fn(async () => false);
   await noteStateIntegrity(cfg, { confirmRuntimeRepair, note: noteMock });
   return confirmRuntimeRepair;
 }
 
-function writeSessionStore(
+async function writeSessionStore(
   cfg: OpenClawConfig,
   sessions: Record<string, { sessionId: string; updatedAt: number } & Record<string, unknown>>,
 ) {
-  setupSessionState(cfg, process.env, process.env.HOME ?? "");
-  const storePath = resolveStorePath(cfg.session?.store, { agentId: "main" });
-  fs.writeFileSync(storePath, JSON.stringify(sessions, null, 2));
+  setupSessionState(process.env, process.env.HOME ?? "");
+  replaceSessionStoreForTest(sessions as Record<string, SessionEntry>);
 }
 
 async function runStateIntegrityText(cfg: OpenClawConfig): Promise<string> {
@@ -122,8 +143,12 @@ async function runOrphanTranscriptCheckWithQmdSessions(enabled: boolean, homeDir
       },
     },
   };
-  setupSessionState(cfg, process.env, homeDir);
-  const sessionsDir = resolveSessionTranscriptsDirForAgent("main", process.env, () => homeDir);
+  setupSessionState(process.env, homeDir);
+  const sessionsDir = resolveLegacySessionTranscriptsDirForAgent(
+    "main",
+    process.env,
+    () => homeDir,
+  );
   fs.writeFileSync(path.join(sessionsDir, "orphan-session.jsonl"), '{"type":"session"}\n');
   const confirmRuntimeRepair = vi.fn(async () => false);
   await noteStateIntegrity(cfg, { confirmRuntimeRepair, note: noteMock });
@@ -146,6 +171,7 @@ describe("doctor state integrity oauth dir checks", () => {
   });
 
   afterEach(() => {
+    closeOpenClawStateDatabaseForTest();
     restoreEnv(envSnapshot);
     fs.rmSync(tempHome, { recursive: true, force: true });
   });
@@ -157,6 +183,18 @@ describe("doctor state integrity oauth dir checks", () => {
     const text = stateIntegrityText();
     expect(text).toContain("OAuth dir not present");
     expect(text).not.toContain("CRITICAL: OAuth dir missing");
+  });
+
+  it("does not require the legacy sessions directory for SQLite-backed sessions", async () => {
+    const cfg: OpenClawConfig = {};
+    const confirmRuntimeRepair = await runStateIntegrity(cfg);
+
+    expect(stateIntegrityText()).not.toContain("CRITICAL: Sessions dir missing");
+    expect(confirmRuntimeRepair).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining("Create Sessions dir"),
+      }),
+    );
   });
 
   it("does not prompt for oauth dir when whatsapp is configured without persisted auth state", async () => {
@@ -236,7 +274,7 @@ describe("doctor state integrity oauth dir checks", () => {
 
   it("warns about tombstoned subagent restart recovery sessions", async () => {
     const cfg: OpenClawConfig = {};
-    writeSessionStore(cfg, {
+    await writeSessionStore(cfg, {
       "agent:main:subagent:wedged-child": {
         sessionId: "session-wedged-child",
         updatedAt: Date.now(),
@@ -268,7 +306,7 @@ describe("doctor state integrity oauth dir checks", () => {
   it("clears stale aborted recovery flags for tombstoned subagent sessions when approved", async () => {
     const cfg: OpenClawConfig = {};
     const sessionKey = "agent:main:subagent:wedged-child";
-    writeSessionStore(cfg, {
+    await writeSessionStore(cfg, {
       [sessionKey]: {
         sessionId: "session-wedged-child",
         updatedAt: 0,
@@ -288,8 +326,7 @@ describe("doctor state integrity oauth dir checks", () => {
     );
     await noteStateIntegrity(cfg, { confirmRuntimeRepair, note: noteMock });
 
-    const storePath = resolveStorePath(cfg.session?.store, { agentId: "main" });
-    const persisted = JSON.parse(fs.readFileSync(storePath, "utf8")) as Record<
+    const persisted = readSessionStoreForTest() as Record<
       string,
       { abortedLastRun?: boolean; updatedAt?: number }
     >;
@@ -359,36 +396,41 @@ describe("doctor state integrity oauth dir checks", () => {
     }
   });
 
-  it("detects orphan transcripts and offers archival remediation", async () => {
+  it("detects orphan transcripts and offers delete remediation", async () => {
     const cfg: OpenClawConfig = {};
-    setupSessionState(cfg, process.env, process.env.HOME ?? "");
-    const sessionsDir = resolveSessionTranscriptsDirForAgent("main", process.env, () => tempHome);
+    setupSessionState(process.env, process.env.HOME ?? "");
+    const sessionsDir = resolveLegacySessionTranscriptsDirForAgent(
+      "main",
+      process.env,
+      () => tempHome,
+    );
     fs.writeFileSync(path.join(sessionsDir, "orphan-session.jsonl"), '{"type":"session"}\n');
     const confirmRuntimeRepair = vi.fn(async (params: { message: string }) =>
-      params.message.includes("This only renames them to *.deleted.<timestamp>."),
+      params.message.includes("Delete 1 orphan transcript file"),
     );
     await noteStateIntegrity(cfg, { confirmRuntimeRepair, note: noteMock });
     expect(stateIntegrityText()).toContain(
-      "These .jsonl files are no longer referenced by sessions.json",
+      "These legacy .jsonl files are no longer referenced by SQLite session rows",
     );
     expect(stateIntegrityText()).toContain("Examples: orphan-session.jsonl");
     expect(confirmRuntimeRepair).toHaveBeenCalledWith(
       expect.objectContaining({
-        message: expect.stringContaining("This only renames them to *.deleted.<timestamp>."),
+        message: expect.stringContaining("Delete 1 orphan transcript file"),
         requiresInteractiveConfirmation: true,
       }),
     );
     const files = fs.readdirSync(sessionsDir);
-    const archivedOrphanTranscripts = files.filter((name) =>
-      name.startsWith("orphan-session.jsonl.deleted."),
-    );
-    expect(archivedOrphanTranscripts.length).toBeGreaterThan(0);
+    expect(files).not.toContain("orphan-session.jsonl");
   });
 
-  it("does not auto-archive orphan transcripts from non-interactive repair mode", async () => {
+  it("does not auto-delete orphan transcripts from non-interactive repair mode", async () => {
     const cfg: OpenClawConfig = {};
-    setupSessionState(cfg, process.env, process.env.HOME ?? "");
-    const sessionsDir = resolveSessionTranscriptsDirForAgent("main", process.env, () => tempHome);
+    setupSessionState(process.env, process.env.HOME ?? "");
+    const sessionsDir = resolveLegacySessionTranscriptsDirForAgent(
+      "main",
+      process.env,
+      () => tempHome,
+    );
     fs.writeFileSync(path.join(sessionsDir, "orphan-session.jsonl"), '{"type":"session"}\n');
     const confirmRuntimeRepair = vi.fn(
       async (params: { initialValue?: boolean; requiresInteractiveConfirmation?: boolean }) =>
@@ -404,14 +446,10 @@ describe("doctor state integrity oauth dir checks", () => {
     );
     const files = fs.readdirSync(sessionsDir);
     expect(files).toContain("orphan-session.jsonl");
-    const archivedOrphanTranscripts = files.filter((name) =>
-      name.startsWith("orphan-session.jsonl.deleted."),
-    );
-    expect(archivedOrphanTranscripts).toStrictEqual([]);
   });
 
   it.skipIf(process.platform === "win32")(
-    "does not archive referenced transcripts when the state dir path resolves through a symlink",
+    "treats symlinked legacy transcript files as orphan cleanup candidates",
     async () => {
       const cfg: OpenClawConfig = {};
       const originalHome = tempHome;
@@ -425,15 +463,15 @@ describe("doctor state integrity oauth dir checks", () => {
         process.env.OPENCLAW_HOME = symlinkHome;
         process.env.OPENCLAW_STATE_DIR = path.join(symlinkHome, ".openclaw");
 
-        setupSessionState(cfg, process.env, symlinkHome);
-        const sessionsDir = resolveSessionTranscriptsDirForAgent(
+        setupSessionState(process.env, symlinkHome);
+        const sessionsDir = resolveLegacySessionTranscriptsDirForAgent(
           "main",
           process.env,
           () => symlinkHome,
         );
         const transcriptPath = path.join(sessionsDir, "linked-session.jsonl");
         fs.writeFileSync(transcriptPath, '{"type":"session"}\n');
-        writeSessionStore(cfg, {
+        await writeSessionStore(cfg, {
           "agent:main:main": {
             sessionId: "linked-session",
             updatedAt: Date.now(),
@@ -441,15 +479,14 @@ describe("doctor state integrity oauth dir checks", () => {
         });
 
         const confirmRuntimeRepair = vi.fn(async (params: { message: string }) =>
-          params.message.includes("This only renames them to *.deleted.<timestamp>."),
+          params.message.includes("Delete 1 orphan transcript file"),
         );
         await noteStateIntegrity(cfg, { confirmRuntimeRepair, note: noteMock });
 
-        expect(fs.existsSync(transcriptPath)).toBe(true);
-        expect(fs.readdirSync(sessionsDir)).not.toEqual(
-          expect.arrayContaining([expect.stringContaining(".deleted.")]),
+        expect(fs.existsSync(transcriptPath)).toBe(false);
+        expect(stateIntegrityText()).toContain(
+          "These legacy .jsonl files are no longer referenced by SQLite session rows",
         );
-        expect(stateIntegrityText()).not.toContain("These .jsonl files are no longer referenced");
       } finally {
         fs.rmSync(symlinkHome, { force: true, recursive: true });
       }
@@ -460,7 +497,7 @@ describe("doctor state integrity oauth dir checks", () => {
     const confirmRuntimeRepair = await runOrphanTranscriptCheckWithQmdSessions(true, tempHome);
 
     expect(stateIntegrityText()).not.toContain(
-      "These .jsonl files are no longer referenced by sessions.json",
+      "These legacy .jsonl files are no longer referenced by SQLite session rows",
     );
     expect(confirmRuntimeRepair).not.toHaveBeenCalled();
   });
@@ -469,14 +506,14 @@ describe("doctor state integrity oauth dir checks", () => {
     const confirmRuntimeRepair = await runOrphanTranscriptCheckWithQmdSessions(false, tempHome);
 
     expect(stateIntegrityText()).toContain(
-      "These .jsonl files are no longer referenced by sessions.json",
+      "These legacy .jsonl files are no longer referenced by SQLite session rows",
     );
     expect(confirmRuntimeRepair).toHaveBeenCalled();
   });
 
   it("prints openclaw-only verification hints when recent sessions are missing transcripts", async () => {
     const cfg: OpenClawConfig = {};
-    writeSessionStore(cfg, {
+    await writeSessionStore(cfg, {
       "agent:main:main": {
         sessionId: "missing-transcript",
         updatedAt: Date.now(),
@@ -484,91 +521,89 @@ describe("doctor state integrity oauth dir checks", () => {
     });
     const text = await runStateIntegrityText(cfg);
     expect(text).toContain("recent sessions are missing transcripts");
-    expect(text).toMatch(/openclaw sessions --store ".*sessions\.json"/);
-    expect(text).toMatch(/openclaw sessions cleanup --store ".*sessions\.json" --dry-run/);
-    expect(text).toMatch(
-      /openclaw sessions cleanup --store ".*sessions\.json" --enforce --fix-missing/,
-    );
+    expect(text).toContain("openclaw doctor --fix");
+    expect(text).toContain("reset or delete the affected sessions explicitly");
+    expect(text).not.toContain("openclaw sessions cleanup");
     expect(text).not.toContain("--active");
     expect(text).not.toContain(" ls ");
   });
 
   it("moves a heartbeat-poisoned main session and clears stale TUI restore pointers", async () => {
     const cfg: OpenClawConfig = {};
-    setupSessionState(cfg, process.env, tempHome);
-    const sessionsDir = resolveSessionTranscriptsDirForAgent("main", process.env, () => tempHome);
-    fs.writeFileSync(
-      path.join(sessionsDir, "heartbeat-session.jsonl"),
-      [
-        JSON.stringify({ message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } }),
-        JSON.stringify({ message: { role: "assistant", content: "HEARTBEAT_OK" } }),
-        "",
-      ].join("\n"),
+    setupSessionState(process.env, tempHome);
+    const sessionsDir = resolveLegacySessionTranscriptsDirForAgent(
+      "main",
+      process.env,
+      () => tempHome,
     );
-    writeSessionStore(cfg, {
+    const heartbeatTranscriptPath = path.join(sessionsDir, "heartbeat-session.jsonl");
+    replaceSqliteSessionTranscriptEvents({
+      agentId: "main",
+      sessionId: "heartbeat-session",
+      events: [
+        { message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } },
+        { message: { role: "assistant", content: "HEARTBEAT_OK" } },
+      ],
+    });
+    await writeSessionStore(cfg, {
       "agent:main:main": {
         sessionId: "heartbeat-session",
+        sessionFile: heartbeatTranscriptPath,
         updatedAt: Date.now(),
       },
     });
-    const tuiLastSessionPath = path.join(
-      process.env.OPENCLAW_STATE_DIR ?? "",
-      "tui",
-      "last-session.json",
-    );
-    fs.mkdirSync(path.dirname(tuiLastSessionPath), { recursive: true });
-    fs.writeFileSync(
-      tuiLastSessionPath,
-      JSON.stringify(
-        {
-          default: { sessionKey: "agent:main:main", updatedAt: Date.now() },
-          telegram: { sessionKey: "agent:main:telegram:thread", updatedAt: Date.now() },
-        },
-        null,
-        2,
-      ),
-    );
+    const stateDir = process.env.OPENCLAW_STATE_DIR ?? "";
+    await writeTuiLastSessionKey({
+      stateDir,
+      scopeKey: "default",
+      sessionKey: "agent:main:main",
+    });
+    await writeTuiLastSessionKey({
+      stateDir,
+      scopeKey: "telegram",
+      sessionKey: "agent:main:telegram:thread",
+    });
 
     const confirmRuntimeRepair = vi.fn(async (params: { message: string }) =>
       params.message.startsWith("Move heartbeat-owned main session"),
     );
     await noteStateIntegrity(cfg, { confirmRuntimeRepair, note: noteMock });
 
-    const storePath = resolveStorePath(cfg.session?.store, { agentId: "main" });
-    const store = JSON.parse(fs.readFileSync(storePath, "utf8")) as Record<string, SessionEntry>;
+    const store = readSessionStoreForTest();
     const recoveredKey = Object.keys(store).find((key) =>
       key.startsWith("agent:main:heartbeat-recovered-"),
     );
     expect(store["agent:main:main"]).toBeUndefined();
-    if (recoveredKey === undefined) {
-      throw new Error("expected recovered heartbeat session key");
-    }
-    expect(store[recoveredKey]?.sessionId).toBe("heartbeat-session");
+    expect(recoveredKey).toBeDefined();
+    expect(store[recoveredKey ?? ""]?.sessionId).toBe("heartbeat-session");
 
-    const tuiStore = JSON.parse(fs.readFileSync(tuiLastSessionPath, "utf8")) as Record<
-      string,
-      { sessionKey?: string }
-    >;
-    expect(tuiStore.default).toBeUndefined();
-    expect(tuiStore.telegram?.sessionKey).toBe("agent:main:telegram:thread");
+    await expect(readTuiLastSessionKey({ stateDir, scopeKey: "default" })).resolves.toBeNull();
+    await expect(readTuiLastSessionKey({ stateDir, scopeKey: "telegram" })).resolves.toBe(
+      "agent:main:telegram:thread",
+    );
     expect(doctorChangesText()).toContain("Moved heartbeat-owned main session agent:main:main");
     expect(doctorChangesText()).toContain("Cleared 1 stale TUI last-session pointer");
   });
 
   it("does not move a mixed main transcript that has real user activity", async () => {
     const cfg: OpenClawConfig = {};
-    setupSessionState(cfg, process.env, tempHome);
-    const sessionsDir = resolveSessionTranscriptsDirForAgent("main", process.env, () => tempHome);
-    fs.writeFileSync(
-      path.join(sessionsDir, "mixed-session.jsonl"),
-      [
-        JSON.stringify({ message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } }),
-        JSON.stringify({ message: { role: "assistant", content: "HEARTBEAT_OK" } }),
-        JSON.stringify({ message: { role: "user", content: "hello from telegram" } }),
-        "",
-      ].join("\n"),
+    setupSessionState(process.env, tempHome);
+    const sessionsDir = resolveLegacySessionTranscriptsDirForAgent(
+      "main",
+      process.env,
+      () => tempHome,
     );
-    writeSessionStore(cfg, {
+    const mixedTranscriptPath = path.join(sessionsDir, "mixed-session.jsonl");
+    replaceSqliteSessionTranscriptEvents({
+      agentId: "main",
+      sessionId: "mixed-session",
+      events: [
+        { message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } },
+        { message: { role: "assistant", content: "HEARTBEAT_OK" } },
+        { message: { role: "user", content: "hello from telegram" } },
+      ],
+    });
+    await writeSessionStore(cfg, {
       "agent:main:main": {
         sessionId: "mixed-session",
         updatedAt: Date.now(),
@@ -578,12 +613,9 @@ describe("doctor state integrity oauth dir checks", () => {
     const confirmRuntimeRepair = vi.fn(async () => true);
     await noteStateIntegrity(cfg, { confirmRuntimeRepair, note: noteMock });
 
-    const storePath = resolveStorePath(cfg.session?.store, { agentId: "main" });
-    const store = JSON.parse(fs.readFileSync(storePath, "utf8")) as Record<string, SessionEntry>;
+    const store = readSessionStoreForTest();
     expect(store["agent:main:main"]?.sessionId).toBe("mixed-session");
-    expect(Object.keys(store)).not.toEqual(
-      expect.arrayContaining([expect.stringContaining("heartbeat-recovered")]),
-    );
+    expect(Object.keys(store).some((key) => key.includes("heartbeat-recovered"))).toBe(false);
     expect(confirmRuntimeRepair).not.toHaveBeenCalledWith(
       expect.objectContaining({
         message: expect.stringContaining("Move heartbeat-owned main session"),
@@ -625,21 +657,25 @@ describe("doctor state integrity oauth dir checks", () => {
   it("does not let synthetic heartbeat metadata override mixed transcript history", () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-heartbeat-main-mixed-"));
     try {
-      const transcriptPath = path.join(tempDir, "session.jsonl");
-      fs.writeFileSync(
-        transcriptPath,
-        [
-          JSON.stringify({ message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } }),
-          JSON.stringify({ message: { role: "user", content: "real follow-up" } }),
-          "",
-        ].join("\n"),
-      );
+      replaceSqliteSessionTranscriptEvents({
+        agentId: "main",
+        sessionId: "session",
+        events: [
+          { message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } },
+          { message: { role: "user", content: "real follow-up" } },
+        ],
+      });
       const entry: SessionEntry = {
         sessionId: "session",
         updatedAt: 1,
         heartbeatIsolatedBaseSessionKey: "agent:main:main",
       };
-      expect(resolveHeartbeatMainSessionRepairCandidate({ entry, transcriptPath })).toBeNull();
+      expect(
+        resolveHeartbeatMainSessionRepairCandidate({
+          entry,
+          transcriptScope: { agentId: "main", sessionId: "session" },
+        }),
+      ).toBeNull();
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -648,15 +684,14 @@ describe("doctor state integrity oauth dir checks", () => {
   it("does not let heartbeat-looking routing metadata skip mixed transcript checks", () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-heartbeat-main-route-"));
     try {
-      const transcriptPath = path.join(tempDir, "session.jsonl");
-      fs.writeFileSync(
-        transcriptPath,
-        [
-          JSON.stringify({ message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } }),
-          JSON.stringify({ message: { role: "user", content: "real follow-up" } }),
-          "",
-        ].join("\n"),
-      );
+      replaceSqliteSessionTranscriptEvents({
+        agentId: "main",
+        sessionId: "session",
+        events: [
+          { message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } },
+          { message: { role: "user", content: "real follow-up" } },
+        ],
+      });
       const entry = {
         sessionId: "session",
         updatedAt: 1,
@@ -664,7 +699,12 @@ describe("doctor state integrity oauth dir checks", () => {
         source: "heartbeat",
         origin: { provider: "heartbeat" },
       } as SessionEntry & Record<string, unknown>;
-      expect(resolveHeartbeatMainSessionRepairCandidate({ entry, transcriptPath })).toBeNull();
+      expect(
+        resolveHeartbeatMainSessionRepairCandidate({
+          entry,
+          transcriptScope: { agentId: "main", sessionId: "session" },
+        }),
+      ).toBeNull();
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -673,49 +713,47 @@ describe("doctor state integrity oauth dir checks", () => {
   it("does not classify transcripts with real user activity after 400 heartbeat messages", () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-heartbeat-main-cap-"));
     try {
-      const transcriptPath = path.join(tempDir, "session.jsonl");
-      const heartbeatMessages = Array.from({ length: 400 }, () =>
-        JSON.stringify({ message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } }),
-      );
-      fs.writeFileSync(
-        transcriptPath,
-        [
-          ...heartbeatMessages,
-          JSON.stringify({ message: { role: "user", content: "real follow-up" } }),
-          "",
-        ].join("\n"),
-      );
+      replaceSqliteSessionTranscriptEvents({
+        agentId: "main",
+        sessionId: "session",
+        events: [
+          ...Array.from({ length: 400 }, () => ({
+            message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT },
+          })),
+          { message: { role: "user", content: "real follow-up" } },
+        ],
+      });
       const entry: SessionEntry = { sessionId: "session", updatedAt: 1 };
-      expect(resolveHeartbeatMainSessionRepairCandidate({ entry, transcriptPath })).toBeNull();
+      expect(
+        resolveHeartbeatMainSessionRepairCandidate({
+          entry,
+          transcriptScope: { agentId: "main", sessionId: "session" },
+        }),
+      ).toBeNull();
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
 
   it("keeps the heartbeat main-session helper conservative", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-heartbeat-main-helper-"));
-    try {
-      const transcriptPath = path.join(tempDir, "session.jsonl");
-      fs.writeFileSync(
-        transcriptPath,
-        [
-          JSON.stringify({ message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } }),
-          JSON.stringify({ message: { role: "assistant", content: "HEARTBEAT_OK" } }),
-          "",
-        ].join("\n"),
-      );
-      const entry: SessionEntry = { sessionId: "session", updatedAt: 1 };
-      expect(resolveHeartbeatMainSessionRepairCandidate({ entry, transcriptPath })).toMatchObject({
-        reason: "transcript",
-      });
-      entry.lastInteractionAt = 2;
-      expect(resolveHeartbeatMainSessionRepairCandidate({ entry, transcriptPath })).toBeNull();
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    replaceSqliteSessionTranscriptEvents({
+      agentId: "main",
+      sessionId: "session",
+      events: [
+        { message: { role: "user", content: HEARTBEAT_TRANSCRIPT_PROMPT } },
+        { message: { role: "assistant", content: "HEARTBEAT_OK" } },
+      ],
+    });
+    const entry: SessionEntry = { sessionId: "session", updatedAt: 1 };
+    const transcriptScope = { agentId: "main", sessionId: "session" };
+    expect(resolveHeartbeatMainSessionRepairCandidate({ entry, transcriptScope })).toMatchObject({
+      reason: "transcript",
+    });
+    entry.lastInteractionAt = 2;
+    expect(resolveHeartbeatMainSessionRepairCandidate({ entry, transcriptScope })).toBeNull();
   });
 
-  it("moves store entries and clears matching TUI pointers without touching others", () => {
+  it("moves store entries and clears matching TUI pointers without touching others", async () => {
     const store: Record<string, SessionEntry> = {
       "agent:main:main": { sessionId: "main-session", updatedAt: 1 },
     };
@@ -733,26 +771,28 @@ describe("doctor state integrity oauth dir checks", () => {
 
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-tui-pointer-clear-"));
     try {
-      const filePath = path.join(tempDir, "last-session.json");
-      fs.writeFileSync(
-        filePath,
-        JSON.stringify({
-          terminal: { sessionKey: "agent:main:main" },
-          telegram: { sessionKey: "agent:main:telegram:thread" },
-        }),
-      );
+      await writeTuiLastSessionKey({
+        scopeKey: "terminal",
+        sessionKey: "agent:main:main",
+        stateDir: tempDir,
+      });
+      await writeTuiLastSessionKey({
+        scopeKey: "telegram",
+        sessionKey: "agent:main:telegram:thread",
+        stateDir: tempDir,
+      });
       expect(
-        clearTuiLastSessionPointers({
-          filePath,
+        await clearTuiLastSessionPointers({
+          stateDir: tempDir,
           sessionKeys: new Set(["agent:main:main"]),
         }),
       ).toBe(1);
-      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<
-        string,
-        { sessionKey?: string }
-      >;
-      expect(parsed.terminal).toBeUndefined();
-      expect(parsed.telegram?.sessionKey).toBe("agent:main:telegram:thread");
+      await expect(
+        readTuiLastSessionKey({ scopeKey: "terminal", stateDir: tempDir }),
+      ).resolves.toBe(null);
+      await expect(
+        readTuiLastSessionKey({ scopeKey: "telegram", stateDir: tempDir }),
+      ).resolves.toBe("agent:main:telegram:thread");
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -760,7 +800,7 @@ describe("doctor state integrity oauth dir checks", () => {
 
   it("ignores slash-routing sessions for recent missing transcript warnings", async () => {
     const cfg: OpenClawConfig = {};
-    writeSessionStore(cfg, {
+    await writeSessionStore(cfg, {
       "agent:main:telegram:slash:6790081233": {
         sessionId: "missing-slash-transcript",
         updatedAt: Date.now(),

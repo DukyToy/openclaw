@@ -6,13 +6,16 @@ import type {
   SessionBindingAdapter,
   SessionBindingRecord,
 } from "../infra/outbound/session-binding-service.js";
+import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
 import { createEmptyPluginRegistry } from "./registry-empty.js";
 import type { PluginRegistry } from "./registry.js";
 import { cleanupTrackedTempDirs, makeTrackedTempDir } from "./test-helpers/fs-fixtures.js";
 
 const tempDirs: string[] = [];
 const tempRoot = makeTrackedTempDir("openclaw-plugin-binding", tempDirs);
+const stateDir = path.join(tempRoot, "state");
 const approvalsPath = path.join(tempRoot, "plugin-binding-approvals.json");
+const originalOpenClawStateDir = process.env.OPENCLAW_STATE_DIR;
 
 const sessionBindingState = vi.hoisted(() => {
   const records = new Map<string, SessionBindingRecord>();
@@ -164,6 +167,11 @@ function createAdapter(channel: string, accountId: string): SessionBindingAdapte
 }
 
 afterAll(() => {
+  if (originalOpenClawStateDir === undefined) {
+    delete process.env.OPENCLAW_STATE_DIR;
+  } else {
+    process.env.OPENCLAW_STATE_DIR = originalOpenClawStateDir;
+  }
   cleanupTrackedTempDirs(tempDirs);
 });
 
@@ -408,7 +416,10 @@ describe("plugin conversation binding approvals", () => {
     sessionBindingState.reset();
     __testing.reset();
     setActivePluginRegistry(createEmptyPluginRegistry());
+    closeOpenClawStateDatabaseForTest();
+    process.env.OPENCLAW_STATE_DIR = stateDir;
     fs.rmSync(approvalsPath, { force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
     unregisterSessionBindingAdapter({ channel: "discord", accountId: "default" });
     unregisterSessionBindingAdapter({ channel: "discord", accountId: "work" });
     unregisterSessionBindingAdapter({ channel: "discord", accountId: "isolated" });
@@ -605,7 +616,7 @@ describe("plugin conversation binding approvals", () => {
     const data = {
       kind: "codex-app-server-session",
       version: 1,
-      sessionFile: "/tmp/openclaw/session.jsonl",
+      sessionId: "codex-session",
       workspaceDir: "/workspace/openclaw",
     };
     const binding = await requestResolvedBinding(

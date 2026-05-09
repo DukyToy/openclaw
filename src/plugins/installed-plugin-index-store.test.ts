@@ -1,12 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { resolveLegacyInstalledPluginIndexStorePath } from "../commands/doctor/legacy/installed-plugin-index-path.js";
+import { importLegacyInstalledPluginIndexFileToSqlite } from "../commands/doctor/legacy/installed-plugin-index.js";
+import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
+import { readOpenClawStateKvJson } from "../state/openclaw-state-kv.js";
 import type { PluginCandidate } from "./discovery.js";
 import {
   inspectPersistedInstalledPluginIndex,
   readPersistedInstalledPluginIndex,
   refreshPersistedInstalledPluginIndex,
-  resolveInstalledPluginIndexStorePath,
   writePersistedInstalledPluginIndex,
 } from "./installed-plugin-index-store.js";
 import type { InstalledPluginIndex } from "./installed-plugin-index.js";
@@ -15,6 +18,7 @@ import { cleanupTrackedTempDirs, makeTrackedTempDir } from "./test-helpers/fs-fi
 const tempDirs: string[] = [];
 
 afterEach(() => {
+  closeOpenClawStateDatabaseForTest();
   cleanupTrackedTempDirs(tempDirs);
 });
 
@@ -83,30 +87,33 @@ describe("installed plugin index persistence", () => {
   it("resolves the persisted index path under the state plugins directory", () => {
     const stateDir = makeTempDir();
 
-    expect(resolveInstalledPluginIndexStorePath({ stateDir })).toBe(
+    expect(resolveLegacyInstalledPluginIndexStorePath({ stateDir })).toBe(
       path.join(stateDir, "plugins", "installs.json"),
     );
   });
 
-  it("writes and reads the installed plugin index atomically", async () => {
+  it("writes and reads the installed plugin index from SQLite", async () => {
     const stateDir = makeTempDir();
-    const filePath = resolveInstalledPluginIndexStorePath({ stateDir });
+    const filePath = resolveLegacyInstalledPluginIndexStorePath({ stateDir });
     const index = createIndex();
 
-    await expect(writePersistedInstalledPluginIndex(index, { stateDir })).resolves.toBe(filePath);
+    await writePersistedInstalledPluginIndex(index, { stateDir });
 
-    const raw = fs.readFileSync(filePath, "utf8");
-    expect(raw).toContain('"warning": "DO NOT EDIT.');
-    expect(raw).toContain('"pluginId": "demo"');
-    if (process.platform !== "win32") {
-      expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
-    }
+    expect(fs.existsSync(filePath)).toBe(false);
+    expect(
+      readOpenClawStateKvJson("installed_plugin_index", "current", {
+        env: { OPENCLAW_STATE_DIR: stateDir },
+      }),
+    ).toMatchObject({
+      warning: expect.stringContaining("DO NOT EDIT."),
+      plugins: [expect.objectContaining({ pluginId: "demo" })],
+    });
     await expect(readPersistedInstalledPluginIndex({ stateDir })).resolves.toMatchObject(index);
   });
 
-  it("does not preserve prototype poison keys from persisted index JSON", async () => {
+  it("imports legacy JSON without preserving prototype poison keys", async () => {
     const stateDir = makeTempDir();
-    const filePath = resolveInstalledPluginIndexStorePath({ stateDir });
+    const filePath = resolveLegacyInstalledPluginIndexStorePath({ stateDir });
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const index = createIndex({
       installRecords: {
@@ -126,6 +133,12 @@ describe("installed plugin index persistence", () => {
     });
     fs.writeFileSync(filePath, JSON.stringify(index), "utf8");
 
+    expect(importLegacyInstalledPluginIndexFileToSqlite({ stateDir })).toMatchObject({
+      imported: true,
+      plugins: 1,
+      installRecords: 1,
+      removedSource: true,
+    });
     const persisted = await readPersistedInstalledPluginIndex({ stateDir });
 
     expect(persisted).toMatchObject({
@@ -139,27 +152,34 @@ describe("installed plugin index persistence", () => {
       false,
     );
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(fs.existsSync(filePath)).toBe(false);
   });
 
   it("returns null for missing or invalid persisted indexes", async () => {
     const stateDir = makeTempDir();
     await expect(readPersistedInstalledPluginIndex({ stateDir })).resolves.toBeNull();
 
-    const filePath = resolveInstalledPluginIndexStorePath({ stateDir });
+    const filePath = resolveLegacyInstalledPluginIndexStorePath({ stateDir });
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, JSON.stringify({ version: 999 }), "utf8");
 
+    expect(importLegacyInstalledPluginIndexFileToSqlite({ stateDir })).toMatchObject({
+      imported: false,
+    });
     await expect(readPersistedInstalledPluginIndex({ stateDir })).resolves.toBeNull();
   });
 
-  it("rejects pre-migration persisted indexes so update can rebuild them", async () => {
+  it("rejects pre-migration legacy indexes so update can rebuild them", async () => {
     const stateDir = makeTempDir();
-    const filePath = resolveInstalledPluginIndexStorePath({ stateDir });
+    const filePath = resolveLegacyInstalledPluginIndexStorePath({ stateDir });
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const legacyIndex = createIndex();
     delete (legacyIndex as unknown as Record<string, unknown>).migrationVersion;
     fs.writeFileSync(filePath, JSON.stringify(legacyIndex), "utf8");
 
+    expect(importLegacyInstalledPluginIndexFileToSqlite({ stateDir })).toMatchObject({
+      imported: false,
+    });
     await expect(readPersistedInstalledPluginIndex({ stateDir })).resolves.toBeNull();
   });
 

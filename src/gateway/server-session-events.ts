@@ -1,3 +1,4 @@
+import { resolveAgentIdFromSessionKey } from "../routing/session-key.js";
 import type { SessionLifecycleEvent } from "../sessions/session-lifecycle-events.js";
 import type { SessionTranscriptUpdate } from "../sessions/transcript-events.js";
 import { projectChatDisplayMessage } from "./chat-display-projection.js";
@@ -6,7 +7,7 @@ import type {
   SessionEventSubscriberRegistry,
   SessionMessageSubscriberRegistry,
 } from "./server-chat.js";
-import { resolveSessionKeyForTranscriptFile } from "./session-transcript-key.js";
+import { resolveSessionKeyForSessionScope } from "./session-transcript-key.js";
 import {
   attachOpenClawTranscriptMeta,
   loadGatewaySessionRow,
@@ -104,7 +105,14 @@ async function handleTranscriptUpdateBroadcast(
   },
   update: SessionTranscriptUpdate,
 ): Promise<void> {
-  const sessionKey = update.sessionKey ?? resolveSessionKeyForTranscriptFile(update.sessionFile);
+  const sessionKey =
+    update.sessionKey ??
+    (update.sessionId
+      ? resolveSessionKeyForSessionScope({
+          agentId: update.agentId,
+          sessionId: update.sessionId,
+        })
+      : undefined);
   if (!sessionKey || update.message === undefined) {
     return;
   }
@@ -118,9 +126,10 @@ async function handleTranscriptUpdateBroadcast(
   if (connIds.size === 0) {
     return;
   }
-  const { entry, storePath } = loadSessionEntry(sessionKey);
+  const { entry } = loadSessionEntry(sessionKey);
+  const agentId = resolveAgentIdFromSessionKey(sessionKey);
   const messageSeq = entry?.sessionId
-    ? await readSessionMessageCountAsync(entry.sessionId, storePath, entry.sessionFile)
+    ? await readSessionMessageCountAsync({ agentId, sessionId: entry.sessionId })
     : undefined;
   const sessionSnapshot = buildGatewaySessionSnapshot({
     sessionRow: loadGatewaySessionRow(sessionKey, { transcriptUsageMaxBytes: 64 * 1024 }),

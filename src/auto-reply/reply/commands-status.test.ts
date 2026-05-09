@@ -10,6 +10,7 @@ import {
   addSubagentRunForTests,
   resetSubagentRegistryForTests,
 } from "../../agents/subagent-registry.js";
+import { replaceSqliteSessionTranscriptEvents } from "../../config/sessions/transcript-store.sqlite.js";
 import type { ModelDefinitionConfig } from "../../config/types.models.js";
 import {
   completeTaskRunByRunId,
@@ -77,7 +78,6 @@ async function buildStatusReplyForTest(params: { sessionKey?: string; verbose?: 
     sessionKey,
     parentSessionKey: sessionKey,
     sessionScope: commandParams.sessionScope,
-    storePath: commandParams.storePath,
     provider: "anthropic",
     model: "claude-opus-4-6",
     contextTokens: 0,
@@ -117,7 +117,6 @@ afterEach(() => {
 });
 
 function writeTranscriptUsageLog(params: {
-  dir: string;
   agentId: string;
   sessionId: string;
   usage: {
@@ -128,27 +127,20 @@ function writeTranscriptUsageLog(params: {
     totalTokens: number;
   };
 }) {
-  const logPath = path.join(
-    params.dir,
-    ".openclaw",
-    "agents",
-    params.agentId,
-    "sessions",
-    `${params.sessionId}.jsonl`,
-  );
-  fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  fs.writeFileSync(
-    logPath,
-    JSON.stringify({
-      type: "message",
-      message: {
-        role: "assistant",
-        model: "claude-opus-4-5",
-        usage: params.usage,
+  replaceSqliteSessionTranscriptEvents({
+    agentId: params.agentId,
+    sessionId: params.sessionId,
+    events: [
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          model: "claude-opus-4-5",
+          usage: params.usage,
+        },
       },
-    }),
-    "utf-8",
-  );
+    ],
+  });
 }
 
 describe("buildStatusReply subagent summary", () => {
@@ -487,7 +479,6 @@ describe("buildStatusReply subagent summary", () => {
     await withTempHome(async (dir) => {
       const sessionId = "sess-status-transcript";
       writeTranscriptUsageLog({
-        dir,
         agentId: "main",
         sessionId,
         usage: {

@@ -9,19 +9,12 @@ import {
 } from "../agents/subagent-recovery-state.js";
 import { formatCliCommand } from "../cli/command-format.js";
 import { resolveOAuthDir, resolveStateDir } from "../config/paths.js";
-import {
-  formatSessionArchiveTimestamp,
-  isPrimarySessionTranscriptFileName,
-} from "../config/sessions/artifacts.js";
 import { resolveMainSessionKey } from "../config/sessions/main-session.js";
+import { listSessionEntries, upsertSessionEntry } from "../config/sessions/store.js";
 import {
-  resolveSessionFilePath,
-  resolveSessionFilePathOptions,
-  resolveSessionTranscriptsDirForAgent,
-  resolveStorePath,
-} from "../config/sessions/paths.js";
-import { loadSessionStore } from "../config/sessions/store-load.js";
-import { updateSessionStore } from "../config/sessions/store.js";
+  hasSqliteSessionTranscriptEvents,
+  loadSqliteSessionTranscriptEvents,
+} from "../config/sessions/transcript-store.sqlite.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { resolveRequiredHomeDir } from "../infra/home-dir.js";
 import { resolveMemoryBackendConfig } from "../memory-host-sdk/engine-storage.js";
@@ -34,6 +27,10 @@ import { note } from "../terminal/note.js";
 import { shortenHomePath } from "../utils.js";
 import { repairHeartbeatPoisonedMainSession } from "./doctor-heartbeat-main-session-repair.js";
 import { runPluginSessionStateDoctorRepairs } from "./doctor-session-state-providers.js";
+import {
+  isPrimaryLegacySessionTranscriptFileName,
+  resolveLegacySessionTranscriptsDirForAgent,
+} from "./doctor/legacy/session-file-artifacts.js";
 
 type DoctorPrompterLike = {
   confirmRuntimeRepair: (params: {
@@ -84,10 +81,6 @@ function tryResolveNativeRealPath(targetPath: string): string | null {
   } catch {
     return null;
   }
-}
-
-function resolveComparableTranscriptPath(filePath: string): string {
-  return tryResolveNativeRealPath(filePath) ?? path.resolve(filePath);
 }
 
 function isReachableConfiguredAgentDir(params: {
@@ -216,6 +209,45 @@ function countJsonlLines(filePath: string): number {
   } catch {
     return 0;
   }
+}
+
+function resolveTranscriptSqliteScope(params: { agentId: string; sessionId: string }): {
+  agentId: string;
+  sessionId: string;
+} {
+  return {
+    agentId: params.agentId,
+    sessionId: params.sessionId,
+  };
+}
+
+function hasSessionTranscript(params: {
+  agentId: string;
+  sessionId: string;
+  legacyTranscriptPath?: string;
+}): boolean {
+  const scope = resolveTranscriptSqliteScope(params);
+  return (
+    hasSqliteSessionTranscriptEvents(scope) ||
+    (params.legacyTranscriptPath ? existsFile(params.legacyTranscriptPath) : false)
+  );
+}
+
+function countSessionTranscriptEvents(params: {
+  agentId: string;
+  sessionId: string;
+  legacyTranscriptPath?: string;
+}): number {
+  const scope = resolveTranscriptSqliteScope(params);
+  const sqliteEvents = loadSqliteSessionTranscriptEvents(scope);
+  if (sqliteEvents.length > 0) {
+    return sqliteEvents.length;
+  }
+  return params.legacyTranscriptPath ? countJsonlLines(params.legacyTranscriptPath) : 0;
+}
+
+function resolveLegacyTranscriptPathForSession(sessionsDir: string, sessionId: string): string {
+  return path.join(sessionsDir, `${sessionId}.jsonl`);
 }
 
 function findOtherStateDirs(stateDir: string): string[] {
@@ -580,7 +612,7 @@ function shouldRequireOAuthDir(cfg: OpenClawConfig, env: NodeJS.ProcessEnv): boo
   if ([...withPersistedAuth].some((channelId) => !withoutPersistedAuth.has(channelId))) {
     return true;
   }
-  // Pairing allowlists are persisted under credentials/<channel>-allowFrom.json.
+  // Pairing allowlists are persisted in the shared SQLite state database.
   for (const [channelId, channelCfg] of Object.entries(channels)) {
     if (channelId === "defaults" || channelId === "modelByChannel") {
       continue;
@@ -611,14 +643,10 @@ export async function noteStateIntegrity(
   const defaultStateDir = path.join(homedir(), ".openclaw");
   const oauthDir = resolveOAuthDir(env, stateDir);
   const agentId = resolveDefaultAgentId(cfg);
-  const sessionsDir = resolveSessionTranscriptsDirForAgent(agentId, env, homedir);
-  const storePath = resolveStorePath(cfg.session?.store, { agentId });
-  const storeDir = path.dirname(storePath);
-  const absoluteStorePath = path.resolve(storePath);
+  const sessionsDir = resolveLegacySessionTranscriptsDirForAgent(agentId, env, homedir);
   const displayStateDir = shortenHomePath(stateDir);
   const displayOauthDir = shortenHomePath(oauthDir);
   const displaySessionsDir = shortenHomePath(sessionsDir);
-  const displayStoreDir = shortenHomePath(storeDir);
   const displayConfigPath = configPath ? shortenHomePath(configPath) : undefined;
   const requireOAuthDir = shouldRequireOAuthDir(cfg, env);
   const cloudSyncedStateDir = detectMacCloudSyncedStateDir(stateDir);
@@ -629,7 +657,7 @@ export async function noteStateIntegrity(
     warnings.push(
       [
         `- State directory is under macOS cloud-synced storage (${displayStateDir}; ${cloudSyncedStateDir.storage}).`,
-        "- This can cause slow I/O and sync/lock races for sessions and credentials.",
+        "- This can cause slow I/O and sync/lock races for credentials and legacy migration inputs.",
         "- Prefer a local non-synced state dir (for example: ~/.openclaw).",
         `  Set locally: OPENCLAW_STATE_DIR=~/.openclaw ${formatCliCommand("openclaw doctor")}`,
       ].join("\n"),
@@ -744,8 +772,6 @@ export async function noteStateIntegrity(
 
   if (stateDirExists) {
     const dirCandidates = new Map<string, string>();
-    dirCandidates.set(sessionsDir, "Sessions dir");
-    dirCandidates.set(storeDir, "Session store dir");
     if (requireOAuthDir) {
       dirCandidates.set(oauthDir, "OAuth dir");
     } else if (!existsDir(oauthDir)) {
@@ -756,9 +782,6 @@ export async function noteStateIntegrity(
     const displayDirFor = (dir: string) => {
       if (dir === sessionsDir) {
         return displaySessionsDir;
-      }
-      if (dir === storeDir) {
-        return displayStoreDir;
       }
       if (dir === oauthDir) {
         return displayOauthDir;
@@ -839,8 +862,10 @@ export async function noteStateIntegrity(
     );
   }
 
-  const store = loadSessionStore(storePath);
-  const sessionPathOpts = resolveSessionFilePathOptions({ agentId, storePath });
+  const store = Object.fromEntries(
+    listSessionEntries({ agentId, env }).map(({ sessionKey, entry }) => [sessionKey, entry]),
+  );
+  const sessionPathOpts = { agentId };
   const entries = Object.entries(store).filter(([, entry]) => entry && typeof entry === "object");
   if (entries.length > 0) {
     const recent = entries
@@ -857,16 +882,18 @@ export async function noteStateIntegrity(
       if (!sessionId) {
         return false;
       }
-      const transcriptPath = resolveSessionFilePath(sessionId, entry, sessionPathOpts);
-      return !existsFile(transcriptPath);
+      return !hasSessionTranscript({
+        agentId,
+        sessionId,
+        legacyTranscriptPath: resolveLegacyTranscriptPathForSession(sessionsDir, sessionId),
+      });
     });
     if (missing.length > 0) {
       warnings.push(
         [
           `- ${missing.length}/${recentTranscriptCandidates.length} recent sessions are missing transcripts.`,
-          `  Verify sessions in store: ${formatCliCommand(`openclaw sessions --store "${absoluteStorePath}"`)}`,
-          `  Preview cleanup impact: ${formatCliCommand(`openclaw sessions cleanup --store "${absoluteStorePath}" --dry-run`)}`,
-          `  Prune missing entries: ${formatCliCommand(`openclaw sessions cleanup --store "${absoluteStorePath}" --enforce --fix-missing`)}`,
+          `  Run migration/import repair: ${formatCliCommand("openclaw doctor --fix")}`,
+          "  If the transcript sources are gone, reset or delete the affected sessions explicitly.",
         ].join("\n"),
       );
     }
@@ -894,15 +921,17 @@ export async function noteStateIntegrity(
       if (repairWedged) {
         let repaired = 0;
         const repairedAt = Date.now();
-        await updateSessionStore(absoluteStorePath, (currentStore) => {
-          for (const [key] of wedgedSubagentSessions) {
-            const current = currentStore[key];
-            if (current && clearWedgedSubagentRecoveryAbort(current, repairedAt)) {
+        for (const [key] of wedgedSubagentSessions) {
+          const current = store[key];
+          if (current) {
+            const next = structuredClone(current);
+            if (clearWedgedSubagentRecoveryAbort(next, repairedAt)) {
               repaired += 1;
-              currentStore[key] = current;
+              upsertSessionEntry({ agentId, env, sessionKey: key, entry: next });
+              store[key] = next;
             }
           }
-        });
+        }
         if (repaired > 0) {
           changes.push(
             `- Cleared aborted restart-recovery flags for ${countLabel(
@@ -925,7 +954,6 @@ export async function noteStateIntegrity(
     await runPluginSessionStateDoctorRepairs({
       cfg,
       store,
-      absoluteStorePath,
       prompter,
       env,
       warnings,
@@ -935,7 +963,6 @@ export async function noteStateIntegrity(
     await repairHeartbeatPoisonedMainSession({
       cfg,
       store,
-      absoluteStorePath,
       stateDir,
       sessionPathOpts,
       prompter,
@@ -946,20 +973,25 @@ export async function noteStateIntegrity(
     const mainKey = resolveMainSessionKey(cfg);
     const mainEntry = store[mainKey];
     if (mainEntry?.sessionId) {
-      const transcriptPath = resolveSessionFilePath(
+      const legacyTranscriptPath = resolveLegacyTranscriptPathForSession(
+        sessionsDir,
         mainEntry.sessionId,
-        mainEntry,
-        sessionPathOpts,
       );
-      if (!existsFile(transcriptPath)) {
+      if (
+        !hasSessionTranscript({ agentId, sessionId: mainEntry.sessionId, legacyTranscriptPath })
+      ) {
         warnings.push(
-          `- Main session transcript missing (${shortenHomePath(transcriptPath)}). History will appear to reset.`,
+          `- Main session transcript missing (${agentId}/${mainEntry.sessionId}). History will appear to reset.`,
         );
       } else {
-        const lineCount = countJsonlLines(transcriptPath);
-        if (lineCount <= 1) {
+        const eventCount = countSessionTranscriptEvents({
+          agentId,
+          sessionId: mainEntry.sessionId,
+          legacyTranscriptPath,
+        });
+        if (eventCount <= 1) {
           warnings.push(
-            `- Main session transcript has only ${lineCount} line. Session history may not be appending.`,
+            `- Main session transcript has only ${eventCount} event. Session history may not be appending.`,
           );
         }
       }
@@ -967,61 +999,41 @@ export async function noteStateIntegrity(
   }
 
   if (existsDir(sessionsDir)) {
-    const referencedTranscriptPaths = new Set<string>();
-    for (const [, entry] of entries) {
-      if (!entry?.sessionId) {
-        continue;
-      }
-      try {
-        referencedTranscriptPaths.add(
-          resolveComparableTranscriptPath(
-            resolveSessionFilePath(entry.sessionId, entry, sessionPathOpts),
-          ),
-        );
-      } catch {
-        // ignore invalid legacy paths
-      }
-    }
     const sessionDirEntries = fs.readdirSync(sessionsDir, { withFileTypes: true });
     const orphanTranscriptPaths = sessionDirEntries
-      .filter((entry) => entry.isFile() && isPrimarySessionTranscriptFileName(entry.name))
-      .map((entry) => path.join(sessionsDir, entry.name))
-      .filter(
-        (filePath) => !referencedTranscriptPaths.has(resolveComparableTranscriptPath(filePath)),
-      );
+      .filter((entry) => entry.isFile() && isPrimaryLegacySessionTranscriptFileName(entry.name))
+      .map((entry) => path.join(sessionsDir, entry.name));
     if (orphanTranscriptPaths.length > 0 && !suppressOrphanTranscriptWarning) {
       const orphanCount = countLabel(orphanTranscriptPaths.length, "orphan transcript file");
       const orphanPreview = formatFilePreview(orphanTranscriptPaths);
       warnings.push(
         [
           `- Found ${orphanCount} in ${displaySessionsDir}.`,
-          "  These .jsonl files are no longer referenced by sessions.json, so they are not part of any active session history.",
-          "  Doctor can archive them safely by renaming each file to *.deleted.<timestamp>.",
+          "  These legacy .jsonl files are no longer referenced by SQLite session rows, so they are not part of any active session history.",
+          "  Doctor can delete them after the session transcript migration/import has run.",
           `  Examples: ${orphanPreview}`,
         ].join("\n"),
       );
-      const archiveOrphans = await prompter.confirmRuntimeRepair({
-        message: `Archive ${orphanCount} in ${displaySessionsDir}? This only renames them to *.deleted.<timestamp>.`,
+      const deleteOrphans = await prompter.confirmRuntimeRepair({
+        message: `Delete ${orphanCount} in ${displaySessionsDir}?`,
         initialValue: false,
         requiresInteractiveConfirmation: true,
       });
-      if (archiveOrphans) {
-        let archived = 0;
-        const archivedAt = formatSessionArchiveTimestamp();
+      if (deleteOrphans) {
+        let deleted = 0;
         for (const orphanPath of orphanTranscriptPaths) {
-          const archivedPath = `${orphanPath}.deleted.${archivedAt}`;
           try {
-            fs.renameSync(orphanPath, archivedPath);
-            archived += 1;
+            fs.rmSync(orphanPath, { force: true });
+            deleted += 1;
           } catch (err) {
             warnings.push(
-              `- Failed to archive orphan transcript ${shortenHomePath(orphanPath)}: ${String(err)}`,
+              `- Failed to delete orphan transcript ${shortenHomePath(orphanPath)}: ${String(err)}`,
             );
           }
         }
-        if (archived > 0) {
+        if (deleted > 0) {
           changes.push(
-            `- Archived ${countLabel(archived, "orphan transcript file")} in ${displaySessionsDir} as .deleted timestamped backups.`,
+            `- Deleted ${countLabel(deleted, "orphan transcript file")} in ${displaySessionsDir}.`,
           );
         }
       }

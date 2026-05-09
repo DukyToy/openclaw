@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { resetPluginBlobStoreForTests } from "openclaw/plugin-sdk/plugin-state-runtime";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../api.js";
 import { compileMemoryWikiVault } from "./compile.js";
@@ -11,12 +12,12 @@ import { createMemoryWikiTestHarness } from "./test-helpers.js";
 
 const {
   getActiveMemorySearchManagerMock,
-  loadCombinedSessionStoreForGatewayMock,
+  loadCombinedSessionEntriesForGatewayMock,
   resolveDefaultAgentIdMock,
   resolveSessionAgentIdMock,
 } = vi.hoisted(() => ({
   getActiveMemorySearchManagerMock: vi.fn(),
-  loadCombinedSessionStoreForGatewayMock: vi.fn(),
+  loadCombinedSessionEntriesForGatewayMock: vi.fn(),
   resolveDefaultAgentIdMock: vi.fn(() => "main"),
   resolveSessionAgentIdMock: vi.fn(({ sessionKey }: { sessionKey?: string }) =>
     sessionKey === "agent:secondary:thread" ? "secondary" : "main",
@@ -37,13 +38,14 @@ vi.mock("openclaw/plugin-sdk/session-transcript-hit", async (importOriginal) => 
     await importOriginal<typeof import("openclaw/plugin-sdk/session-transcript-hit")>();
   return {
     ...actual,
-    loadCombinedSessionStoreForGateway: loadCombinedSessionStoreForGatewayMock,
+    loadCombinedSessionEntriesForGateway: loadCombinedSessionEntriesForGatewayMock,
   };
 });
 
 const { createVault } = createMemoryWikiTestHarness();
 let suiteRoot = "";
 let caseIndex = 0;
+let previousStateDir: string | undefined;
 
 function collectWikiResultPaths(results: readonly { corpus: string; path: string }[]): string[] {
   const paths: string[] = [];
@@ -58,17 +60,25 @@ function collectWikiResultPaths(results: readonly { corpus: string; path: string
 beforeEach(() => {
   getActiveMemorySearchManagerMock.mockReset();
   getActiveMemorySearchManagerMock.mockResolvedValue({ manager: null, error: "unavailable" });
-  loadCombinedSessionStoreForGatewayMock.mockReset();
-  loadCombinedSessionStoreForGatewayMock.mockReturnValue({ storePath: "(test)", store: {} });
+  loadCombinedSessionEntriesForGatewayMock.mockReset();
+  loadCombinedSessionEntriesForGatewayMock.mockReturnValue({ databasePath: "(test)", entries: {} });
   resolveDefaultAgentIdMock.mockClear();
   resolveSessionAgentIdMock.mockClear();
 });
 
 beforeAll(async () => {
   suiteRoot = await fs.mkdtemp(path.join(os.tmpdir(), "memory-wiki-query-suite-"));
+  previousStateDir = process.env.OPENCLAW_STATE_DIR;
+  process.env.OPENCLAW_STATE_DIR = path.join(suiteRoot, "state");
 });
 
 afterAll(async () => {
+  resetPluginBlobStoreForTests();
+  if (previousStateDir === undefined) {
+    delete process.env.OPENCLAW_STATE_DIR;
+  } else {
+    process.env.OPENCLAW_STATE_DIR = previousStateDir;
+  }
   if (suiteRoot) {
     await fs.rm(suiteRoot, { recursive: true, force: true });
   }
@@ -107,18 +117,16 @@ function createSessionVisibilityAppConfig(): OpenClawConfig {
 }
 
 function mockSessionTranscriptStore() {
-  loadCombinedSessionStoreForGatewayMock.mockReturnValue({
-    storePath: "(test)",
-    store: {
+  loadCombinedSessionEntriesForGatewayMock.mockReturnValue({
+    databasePath: "(test)",
+    entries: {
       "agent:main:child-session": {
         sessionId: "child-session",
         updatedAt: 1,
-        sessionFile: "/tmp/openclaw/child-session.jsonl",
       },
       "agent:main:sibling-session": {
         sessionId: "sibling-session",
         updatedAt: 2,
-        sessionFile: "/tmp/openclaw/sibling-session.jsonl",
       },
     },
   });
@@ -154,7 +162,7 @@ function createMemoryManager(overrides?: {
 describe("isSessionMemoryPath", () => {
   it("classifies all current session storage layouts", () => {
     for (const relPath of [
-      "sessions/child-session.jsonl",
+      "sessions/main/child-session",
       "qmd/sessions/child-session.md",
       "qmd/sessions-main/child-session.md",
       "qmd\\sessions-main\\child-session.md",
@@ -723,7 +731,7 @@ describe("searchMemoryWiki", () => {
     const manager = createMemoryManager({
       searchResults: [
         {
-          path: "sessions/child-session.jsonl",
+          path: "sessions/main/child-session",
           startLine: 1,
           endLine: 2,
           score: 30,
@@ -760,7 +768,7 @@ describe("searchMemoryWiki", () => {
     });
 
     expect(results.map((result) => result.path)).toEqual([
-      "sessions/child-session.jsonl",
+      "sessions/main/child-session",
       "MEMORY.md",
     ]);
     expect(results.map((result) => result.path)).not.toEqual(
@@ -779,7 +787,7 @@ describe("searchMemoryWiki", () => {
     const manager = createMemoryManager({
       searchResults: [
         {
-          path: "sessions/child-session.jsonl",
+          path: "sessions/main/child-session",
           startLine: 1,
           endLine: 2,
           score: 30,
@@ -816,7 +824,7 @@ describe("searchMemoryWiki", () => {
     });
 
     expect(results.map((result) => result.path)).toEqual([
-      "sessions/child-session.jsonl",
+      "sessions/main/child-session",
       "MEMORY.md",
     ]);
     expect(results.map((result) => result.path)).not.toEqual(
@@ -1188,7 +1196,7 @@ describe("getMemoryWikiPage", () => {
         config,
         agentSessionKey: "agent:main:child-session",
         sandboxed: true,
-        lookup: "sessions/child-session.jsonl",
+        lookup: "sessions/main/child-session",
       }),
     ).rejects.toThrow(/wiki_get requires appConfig/);
   });

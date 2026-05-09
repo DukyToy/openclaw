@@ -1,21 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { loadSessionStore, updateSessionStore, type SessionEntry } from "../config/sessions.js";
-import { resolveAgentMainSessionKey } from "../config/sessions/main-session.js";
-import { resolveStorePath } from "../config/sessions/paths.js";
-import {
-  resolveAllAgentSessionStoreTargetsSync,
-  type SessionStoreTarget,
-} from "../config/sessions/targets.js";
+import { getSessionEntry, patchSessionEntry, type SessionEntry } from "../config/sessions.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import {
-  resolveSessionStoreAgentId,
-  resolveSessionStoreKey,
-} from "../gateway/session-store-key.js";
+import { resolveSessionRowAgentId, resolveSessionRowKey } from "../gateway/session-row-key.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
-import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeOptionalString,
-} from "../shared/string-coerce.js";
+import { normalizeOptionalString } from "../shared/string-coerce.js";
 export { clearPluginOwnedSessionState } from "./host-hook-cleanup.js";
 import {
   buildPluginAgentTurnPrepareContext,
@@ -36,10 +24,6 @@ const PROJECTION_FAILED = Symbol("plugin-session-extension-projection-failed");
 const MAX_PLUGIN_NEXT_TURN_INJECTION_TEXT_LENGTH = 32 * 1024;
 const MAX_PLUGIN_NEXT_TURN_INJECTION_IDEMPOTENCY_KEY_LENGTH = 512;
 const MAX_PLUGIN_NEXT_TURN_INJECTIONS_PER_SESSION = 32;
-
-function isStorePathTemplate(store?: string): boolean {
-  return typeof store === "string" && store.includes("{agentId}");
-}
 
 function normalizeNamespace(value: string): string {
   return value.trim();
@@ -82,126 +66,21 @@ function isExpired(entry: unknown, now: number) {
   return typeof entry.ttlMs === "number" && entry.ttlMs >= 0 && now - entry.createdAt > entry.ttlMs;
 }
 
-function findStoreKeysIgnoreCase(store: Record<string, unknown>, targetKey: string): string[] {
-  const lowered = normalizeLowercaseStringOrEmpty(targetKey);
-  const matches: string[] = [];
-  for (const key of Object.keys(store)) {
-    if (normalizeLowercaseStringOrEmpty(key) === lowered) {
-      matches.push(key);
-    }
-  }
-  return matches;
-}
-
-function findFreshestStoreMatch(
-  store: Record<string, SessionEntry>,
-  ...candidates: string[]
-): { entry: SessionEntry; key: string } | undefined {
-  let freshest: { entry: SessionEntry; key: string } | undefined;
-  for (const candidate of candidates) {
-    const trimmed = normalizeOptionalString(candidate) ?? "";
-    if (!trimmed) {
-      continue;
-    }
-    const exact = store[trimmed];
-    if (exact && (!freshest || (exact.updatedAt ?? 0) >= (freshest.entry.updatedAt ?? 0))) {
-      freshest = { entry: exact, key: trimmed };
-    }
-    for (const legacyKey of findStoreKeysIgnoreCase(store, trimmed)) {
-      const entry = store[legacyKey];
-      if (entry && (!freshest || (entry.updatedAt ?? 0) >= (freshest.entry.updatedAt ?? 0))) {
-        freshest = { entry, key: legacyKey };
-      }
-    }
-  }
-  return freshest;
-}
-
-function resolveSessionStoreCandidates(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-}): SessionStoreTarget[] {
-  const storeConfig = params.cfg.session?.store;
-  const defaultTarget = {
-    agentId: params.agentId,
-    storePath: resolveStorePath(storeConfig, { agentId: params.agentId }),
-  };
-  if (!isStorePathTemplate(storeConfig)) {
-    return [defaultTarget];
-  }
-  const targets = new Map<string, SessionStoreTarget>();
-  targets.set(defaultTarget.storePath, defaultTarget);
-  for (const target of resolveAllAgentSessionStoreTargetsSync(params.cfg)) {
-    if (target.agentId === params.agentId) {
-      targets.set(target.storePath, target);
-    }
-  }
-  return [...targets.values()];
-}
-
-function buildSessionStoreScanTargets(params: {
-  cfg: OpenClawConfig;
-  key: string;
-  canonicalKey: string;
-  agentId: string;
-}): string[] {
-  const targets = new Set<string>();
-  if (params.canonicalKey) {
-    targets.add(params.canonicalKey);
-  }
-  if (params.key && params.key !== params.canonicalKey) {
-    targets.add(params.key);
-  }
-  if (params.canonicalKey === "global" || params.canonicalKey === "unknown") {
-    return [...targets];
-  }
-  const agentMainKey = resolveAgentMainSessionKey({
-    cfg: params.cfg,
-    agentId: params.agentId,
-  });
-  if (params.canonicalKey === agentMainKey) {
-    targets.add(`agent:${params.agentId}:main`);
-  }
-  return [...targets];
-}
-
 function loadPluginHostHookSessionEntry(params: { cfg: OpenClawConfig; sessionKey: string }): {
-  storePath: string;
+  agentId: string;
   entry?: SessionEntry;
   canonicalKey: string;
   storeKey: string;
 } {
   const key = normalizeOptionalString(params.sessionKey) ?? "";
   const cfg = params.cfg;
-  const canonicalKey = resolveSessionStoreKey({ cfg, sessionKey: key });
-  const agentId = resolveSessionStoreAgentId(cfg, canonicalKey);
-  const scanTargets = buildSessionStoreScanTargets({ cfg, key, canonicalKey, agentId });
-  const candidates = resolveSessionStoreCandidates({ cfg, agentId });
-  const fallback = candidates[0] ?? {
-    agentId,
-    storePath: resolveStorePath(cfg.session?.store, { agentId }),
-  };
-  let selectedStorePath = fallback.storePath;
-  let selectedMatch = findFreshestStoreMatch(loadSessionStore(fallback.storePath), ...scanTargets);
-  for (let index = 1; index < candidates.length; index += 1) {
-    const candidate = candidates[index];
-    if (!candidate) {
-      continue;
-    }
-    const match = findFreshestStoreMatch(loadSessionStore(candidate.storePath), ...scanTargets);
-    if (
-      match &&
-      (!selectedMatch || (match.entry.updatedAt ?? 0) >= (selectedMatch.entry.updatedAt ?? 0))
-    ) {
-      selectedStorePath = candidate.storePath;
-      selectedMatch = match;
-    }
-  }
+  const canonicalKey = resolveSessionRowKey({ cfg, sessionKey: key });
+  const agentId = resolveSessionRowAgentId(cfg, canonicalKey);
   return {
-    storePath: selectedStorePath,
-    entry: selectedMatch?.entry,
+    agentId,
+    entry: getSessionEntry({ agentId, sessionKey: canonicalKey }),
     canonicalKey,
-    storeKey: selectedMatch?.key ?? canonicalKey,
+    storeKey: canonicalKey,
   };
 }
 
@@ -291,36 +170,38 @@ export async function enqueuePluginNextTurnInjection(params: {
   });
   let enqueued = false;
   let resultId = record.id;
-  await updateSessionStore(loaded.storePath, (store) => {
-    const entry = store[loaded.storeKey];
-    if (!entry) {
-      return;
-    }
-    const injections = { ...entry.pluginNextTurnInjections };
-    // Guard against malformed/hand-edited persisted state — a non-array value
-    // here would crash the spread/filter and break the whole session's enqueue.
-    const rawExisting = injections[params.pluginId];
-    const existing = (Array.isArray(rawExisting) ? [...rawExisting] : []).filter(
-      (candidate): candidate is PluginNextTurnInjectionRecord => !isExpired(candidate, now),
-    );
-    const duplicate = record.idempotencyKey
-      ? existing.find((candidate) => candidate.idempotencyKey === record.idempotencyKey)
-      : undefined;
-    if (duplicate) {
-      resultId = duplicate.id;
-      injections[params.pluginId] = existing;
+  await patchSessionEntry({
+    agentId: loaded.agentId,
+    sessionKey: loaded.storeKey,
+    fallbackEntry: loaded.entry,
+    update: (entry) => {
+      const injections = { ...entry.pluginNextTurnInjections };
+      // Guard against malformed/hand-edited persisted state — a non-array value
+      // here would crash the spread/filter and break the whole session's enqueue.
+      const rawExisting = injections[params.pluginId];
+      const existing = (Array.isArray(rawExisting) ? [...rawExisting] : []).filter(
+        (candidate): candidate is PluginNextTurnInjectionRecord => !isExpired(candidate, now),
+      );
+      const duplicate = record.idempotencyKey
+        ? existing.find((candidate) => candidate.idempotencyKey === record.idempotencyKey)
+        : undefined;
+      if (duplicate) {
+        resultId = duplicate.id;
+        injections[params.pluginId] = existing;
+        entry.pluginNextTurnInjections = injections;
+        return entry;
+      }
+      if (existing.length >= MAX_PLUGIN_NEXT_TURN_INJECTIONS_PER_SESSION) {
+        injections[params.pluginId] = existing;
+        entry.pluginNextTurnInjections = injections;
+        return entry;
+      }
+      injections[params.pluginId] = [...existing, record];
       entry.pluginNextTurnInjections = injections;
-      return;
-    }
-    if (existing.length >= MAX_PLUGIN_NEXT_TURN_INJECTIONS_PER_SESSION) {
-      injections[params.pluginId] = existing;
-      entry.pluginNextTurnInjections = injections;
-      return;
-    }
-    injections[params.pluginId] = [...existing, record];
-    entry.pluginNextTurnInjections = injections;
-    entry.updatedAt = now;
-    enqueued = true;
+      entry.updatedAt = now;
+      enqueued = true;
+      return entry;
+    },
   });
   return { enqueued, id: resultId, sessionKey: canonicalKey };
 }
@@ -338,9 +219,9 @@ export async function drainPluginNextTurnInjections(params: {
   if (!loaded.entry) {
     return [];
   }
-  // Avoid the locked re-save in updateSessionStore when there is nothing queued.
+  // Avoid a write transaction when there is nothing queued.
   // Drain runs once per prompt build; the common case is no injections, so a
-  // pre-flight read keeps prompt-build off the session-store write path.
+  // pre-flight read keeps prompt-build off the session-row write path.
   // (Concurrently-enqueued injections during this gap land on the next turn.)
   if (
     !loaded.entry.pluginNextTurnInjections ||
@@ -349,40 +230,48 @@ export async function drainPluginNextTurnInjections(params: {
     return [];
   }
   const now = params.now ?? Date.now();
-  return await updateSessionStore(loaded.storePath, (store) => {
-    const entry = store[loaded.storeKey];
-    if (!entry?.pluginNextTurnInjections) {
-      return [];
-    }
-    const activePluginIds = new Set(
-      (getActivePluginRegistry()?.plugins ?? [])
-        .filter((plugin) => plugin.status === "loaded")
-        .map((plugin) => plugin.id),
-    );
-    const drained: PluginNextTurnInjectionRecord[] = [];
-    for (const [pluginId, entries] of Object.entries(entry.pluginNextTurnInjections)) {
-      if (!activePluginIds.has(pluginId) || !isPluginPromptInjectionEnabled(params.cfg, pluginId)) {
-        continue;
+  let drained: PluginNextTurnInjectionRecord[] = [];
+  await patchSessionEntry({
+    agentId: loaded.agentId,
+    sessionKey: loaded.storeKey,
+    fallbackEntry: loaded.entry,
+    update: (entry) => {
+      if (!entry.pluginNextTurnInjections) {
+        return null;
       }
-      // Guard against malformed/hand-edited persisted state — a non-array value
-      // here would crash .filter and break prompt-building for the session.
-      if (!Array.isArray(entries)) {
-        continue;
-      }
-      const liveEntries = entries.filter(
-        (candidate): candidate is PluginNextTurnInjectionRecord => !isExpired(candidate, now),
+      const activePluginIds = new Set(
+        (getActivePluginRegistry()?.plugins ?? [])
+          .filter((plugin) => plugin.status === "loaded")
+          .map((plugin) => plugin.id),
       );
-      drained.push(...liveEntries);
-    }
-    drained.sort((left, right) => left.createdAt - right.createdAt);
-    // A drain is the consume boundary for this session queue. Inactive plugin
-    // records are stale owner state and are discarded with expired records.
-    delete entry.pluginNextTurnInjections;
-    if (drained.length > 0) {
-      entry.updatedAt = now;
-    }
-    return drained;
+      for (const [pluginId, entries] of Object.entries(entry.pluginNextTurnInjections)) {
+        if (
+          !activePluginIds.has(pluginId) ||
+          !isPluginPromptInjectionEnabled(params.cfg, pluginId)
+        ) {
+          continue;
+        }
+        // Guard against malformed/hand-edited persisted state — a non-array value
+        // here would crash .filter and break prompt-building for the session.
+        if (!Array.isArray(entries)) {
+          continue;
+        }
+        const liveEntries = entries.filter(
+          (candidate): candidate is PluginNextTurnInjectionRecord => !isExpired(candidate, now),
+        );
+        drained.push(...liveEntries);
+      }
+      drained.sort((left, right) => left.createdAt - right.createdAt);
+      // A drain is the consume boundary for this session queue. Inactive plugin
+      // records are stale owner state and are discarded with expired records.
+      delete entry.pluginNextTurnInjections;
+      if (drained.length > 0) {
+        entry.updatedAt = now;
+      }
+      return entry;
+    },
   });
+  return drained;
 }
 
 export async function drainPluginNextTurnInjectionContext(params: {
@@ -481,65 +370,68 @@ export async function patchPluginSessionExtension(params: {
     );
   }
   const slotKey = normalizedSlotKey?.ok === true ? normalizedSlotKey.key : undefined;
-  const nextValue = await updateSessionStore(loaded.storePath, (store) => {
-    const entry = store[loaded.storeKey];
-    if (!entry) {
-      return undefined;
-    }
-    const entryRecord = entry as Record<string, unknown>;
-    const pluginExtensions = { ...entry.pluginExtensions };
-    const pluginState = { ...pluginExtensions[pluginId] };
-    if (params.unset === true) {
-      delete pluginState[namespace];
-    } else {
-      pluginState[namespace] = copyJsonValue(nextPluginValue);
-    }
-    if (Object.keys(pluginState).length > 0) {
-      pluginExtensions[pluginId] = pluginState;
-    } else {
-      delete pluginExtensions[pluginId];
-    }
-    if (Object.keys(pluginExtensions).length > 0) {
-      entry.pluginExtensions = pluginExtensions;
-    } else {
-      delete entry.pluginExtensions;
-    }
-    const storedSlotKeys = { ...entry.pluginExtensionSlotKeys };
-    const pluginSlotKeys = { ...storedSlotKeys[pluginId] };
-    const previousSlotKey = normalizeSessionEntrySlotKey(pluginSlotKeys[namespace]);
-    if (previousSlotKey.ok && previousSlotKey.key !== slotKey) {
-      delete entryRecord[previousSlotKey.key];
-    }
-    if (slotKey && params.unset !== true) {
-      pluginSlotKeys[namespace] = slotKey;
-    } else {
-      delete pluginSlotKeys[namespace];
-    }
-    if (Object.keys(pluginSlotKeys).length > 0) {
-      storedSlotKeys[pluginId] = pluginSlotKeys;
-    } else {
-      delete storedSlotKeys[pluginId];
-    }
-    if (Object.keys(storedSlotKeys).length > 0) {
-      entry.pluginExtensionSlotKeys = storedSlotKeys;
-    } else {
-      delete entry.pluginExtensionSlotKeys;
-    }
-    if (slotKey) {
-      const projected = projectSessionExtensionValueForSlot({
-        registration,
-        sessionKey: canonicalKey,
-        sessionId: entry.sessionId,
-        nextValue: params.unset === true ? undefined : nextPluginValue,
-      });
-      if (projected === undefined) {
-        delete entryRecord[slotKey];
+  let nextValue: PluginJsonValue | undefined;
+  await patchSessionEntry({
+    agentId: loaded.agentId,
+    sessionKey: loaded.storeKey,
+    fallbackEntry: loaded.entry,
+    update: (entry) => {
+      const entryRecord = entry as Record<string, unknown>;
+      const pluginExtensions = { ...entry.pluginExtensions };
+      const pluginState = { ...pluginExtensions[pluginId] };
+      if (params.unset === true) {
+        delete pluginState[namespace];
       } else {
-        entryRecord[slotKey] = projected;
+        pluginState[namespace] = copyJsonValue(nextPluginValue);
       }
-    }
-    entry.updatedAt = Date.now();
-    return pluginState[namespace] as PluginJsonValue | undefined;
+      if (Object.keys(pluginState).length > 0) {
+        pluginExtensions[pluginId] = pluginState;
+      } else {
+        delete pluginExtensions[pluginId];
+      }
+      if (Object.keys(pluginExtensions).length > 0) {
+        entry.pluginExtensions = pluginExtensions;
+      } else {
+        delete entry.pluginExtensions;
+      }
+      const storedSlotKeys = { ...entry.pluginExtensionSlotKeys };
+      const pluginSlotKeys = { ...storedSlotKeys[pluginId] };
+      const previousSlotKey = normalizeSessionEntrySlotKey(pluginSlotKeys[namespace]);
+      if (previousSlotKey.ok && previousSlotKey.key !== slotKey) {
+        delete entryRecord[previousSlotKey.key];
+      }
+      if (slotKey && params.unset !== true) {
+        pluginSlotKeys[namespace] = slotKey;
+      } else {
+        delete pluginSlotKeys[namespace];
+      }
+      if (Object.keys(pluginSlotKeys).length > 0) {
+        storedSlotKeys[pluginId] = pluginSlotKeys;
+      } else {
+        delete storedSlotKeys[pluginId];
+      }
+      if (Object.keys(storedSlotKeys).length > 0) {
+        entry.pluginExtensionSlotKeys = storedSlotKeys;
+      } else {
+        delete entry.pluginExtensionSlotKeys;
+      }
+      if (slotKey) {
+        const projected = projectSessionExtensionValueForSlot({
+          registration,
+          sessionKey: canonicalKey,
+          sessionId: entry.sessionId,
+          nextValue: params.unset === true ? undefined : nextPluginValue,
+        });
+        if (projected === undefined) {
+          delete entryRecord[slotKey];
+        } else {
+          entryRecord[slotKey] = projected;
+        }
+      }
+      entry.updatedAt = Date.now();
+      nextValue = pluginState[namespace] as PluginJsonValue | undefined;
+      return entry;
+    },
   });
   return { ok: true, key: canonicalKey, value: nextValue };
 }

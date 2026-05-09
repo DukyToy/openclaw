@@ -7,67 +7,26 @@ import {
 } from "./session-transcript-hit.js";
 
 describe("extractTranscriptStemFromSessionsMemoryHit", () => {
-  it("strips sessions/ and .jsonl for builtin paths", () => {
-    expect(extractTranscriptStemFromSessionsMemoryHit("sessions/abc-uuid.jsonl")).toBe("abc-uuid");
-  });
-
-  it("handles plain basename jsonl", () => {
-    expect(extractTranscriptStemFromSessionsMemoryHit("def-topic-thread.jsonl")).toBe(
-      "def-topic-thread",
-    );
+  it("uses canonical SQLite-backed session memory paths", () => {
+    expect(extractTranscriptStemFromSessionsMemoryHit("sessions/main/abc-uuid")).toBe("abc-uuid");
   });
 
   it("uses .md basename for QMD exports", () => {
     expect(extractTranscriptStemFromSessionsMemoryHit("qmd/sessions/x/y/z.md")).toBe("z");
   });
-
-  it("strips .jsonl.reset.<iso> archive suffix so rotated transcripts resolve to the live stem", () => {
-    expect(
-      extractTranscriptStemFromSessionsMemoryHit(
-        "sessions/abc-uuid.jsonl.reset.2026-02-16T22-26-33.000Z",
-      ),
-    ).toBe("abc-uuid");
-  });
-
-  it("strips .jsonl.deleted.<iso> archive suffix the same way", () => {
-    expect(
-      extractTranscriptStemFromSessionsMemoryHit(
-        "sessions/def-uuid.jsonl.deleted.2026-02-16T22-27-33.000Z",
-      ),
-    ).toBe("def-uuid");
-  });
-
-  it("handles archive suffix on bare basenames without the sessions/ prefix", () => {
-    expect(
-      extractTranscriptStemFromSessionsMemoryHit("ghi-thread.jsonl.reset.2026-02-16T22-28-33.000Z"),
-    ).toBe("ghi-thread");
-  });
-
-  it("does not mistake arbitrary suffixes containing .jsonl. for archives", () => {
-    // Not a real archive pattern: suffix after .jsonl. must be `reset` or `deleted`.
-    expect(
-      extractTranscriptStemFromSessionsMemoryHit("sessions/weird.jsonl.backup.2026-01-01.zst"),
-    ).toBeNull();
-  });
 });
 
 describe("extractTranscriptIdentityFromSessionsMemoryHit", () => {
-  it("extracts owner metadata from agent-scoped session archive paths", () => {
-    expect(
-      extractTranscriptIdentityFromSessionsMemoryHit(
-        "sessions/main/deleted-uuid.jsonl.deleted.2026-02-16T22-27-33.000Z",
-      ),
-    ).toEqual({
-      stem: "deleted-uuid",
+  it("preserves owner metadata for canonical SQLite-backed paths", () => {
+    expect(extractTranscriptIdentityFromSessionsMemoryHit("sessions/main/abc-uuid")).toEqual({
+      stem: "abc-uuid",
       ownerAgentId: "main",
-      archived: true,
     });
   });
 
-  it("does not invent owner metadata for legacy basename-only paths", () => {
-    expect(extractTranscriptIdentityFromSessionsMemoryHit("sessions/abc-uuid.jsonl")).toEqual({
+  it("does not invent owner metadata for basename-only QMD exports", () => {
+    expect(extractTranscriptIdentityFromSessionsMemoryHit("qmd/sessions/abc-uuid.md")).toEqual({
       stem: "abc-uuid",
-      archived: false,
     });
   });
 });
@@ -79,26 +38,18 @@ describe("resolveTranscriptStemToSessionKeys", () => {
     ...overrides,
   });
 
-  it("returns keys for every agent whose store entry matches the stem", () => {
-    const store: Record<string, SessionEntry> = {
-      "agent:main:s1": baseEntry({
-        sessionFile: "/data/sessions/stem-a.jsonl",
-      }),
-      "agent:peer:s2": baseEntry({
-        sessionFile: "/other/volume/stem-a.jsonl",
-      }),
+  it("returns keys for every agent whose session row matches the stem", () => {
+    const entries: Record<string, SessionEntry> = {
+      "agent:main:s1": baseEntry({}),
+      "agent:peer:s2": baseEntry({}),
     };
-    const keys = resolveTranscriptStemToSessionKeys({ store, stem: "stem-a" }).toSorted();
+    const keys = resolveTranscriptStemToSessionKeys({ entries, stem: "stem-a" }).toSorted();
     expect(keys).toEqual(["agent:main:s1", "agent:peer:s2"]);
   });
 
-  it("falls back to archived owner metadata when deleted archives are gone from the live store", () => {
-    const keys = resolveTranscriptStemToSessionKeys({
-      store: {},
-      stem: "deleted-stem",
-      archivedOwnerAgentId: "main",
-    });
+  it("does not synthesize keys when live rows have no matching transcript", () => {
+    const keys = resolveTranscriptStemToSessionKeys({ entries: {}, stem: "deleted-stem" });
 
-    expect(keys).toEqual(["agent:main:deleted-stem"]);
+    expect(keys).toEqual([]);
   });
 });

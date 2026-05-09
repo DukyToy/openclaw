@@ -9,6 +9,7 @@ import {
   startsWithSilentToken,
   stripLeadingSilentToken,
 } from "../../auto-reply/tokens.js";
+import { loadSqliteSessionTranscriptEvents } from "../../config/sessions/transcript-store.sqlite.js";
 import {
   type ClaudeCliFallbackSeed,
   readClaudeCliFallbackSeed,
@@ -68,13 +69,25 @@ async function jsonlFileHasAssistantMessage(filePath: string | undefined): Promi
   }
 }
 
-/**
- * Check whether a session transcript file exists and contains at least one
- * assistant message, indicating that the SessionManager has flushed the
- * initial user+assistant exchange to disk.
- */
-export async function sessionFileHasContent(sessionFile: string | undefined): Promise<boolean> {
-  return await jsonlFileHasAssistantMessage(sessionFile);
+function sqliteTranscriptHasAssistantMessage(
+  scope: { agentId?: string; sessionId?: string } | undefined,
+): boolean {
+  const agentId = scope?.agentId?.trim();
+  const sessionId = scope?.sessionId?.trim();
+  if (!agentId || !sessionId) {
+    return false;
+  }
+  return loadSqliteSessionTranscriptEvents({ agentId, sessionId }).some((entry) => {
+    const record = entry.event as Record<string, unknown> | null;
+    return (record?.message as Record<string, unknown> | undefined)?.role === "assistant";
+  });
+}
+
+/** Check whether the SQLite transcript contains at least one assistant message. */
+export async function sessionTranscriptHasContent(
+  scope: { agentId?: string; sessionId?: string } | undefined,
+): Promise<boolean> {
+  return sqliteTranscriptHasAssistantMessage(scope);
 }
 
 export async function claudeCliSessionTranscriptHasContent(params: {
@@ -262,8 +275,8 @@ export function formatClaudeCliFallbackPrelude(
 
 /**
  * Read the Claude CLI session pointed to by `cliSessionId` and format a
- * fallback prelude. Returns `""` when no session file is found or when the
- * harvested seed has no usable content.
+ * fallback prelude. Returns `""` when no Claude CLI session JSONL is found or
+ * when the harvested seed has no usable content.
  */
 export function buildClaudeCliFallbackContextPrelude(params: {
   cliSessionId: string | undefined;

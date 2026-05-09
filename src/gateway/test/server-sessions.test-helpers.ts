@@ -1,30 +1,31 @@
-import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { AssistantMessage, UserMessage } from "@mariozechner/pi-ai";
 import { afterAll, beforeAll, beforeEach, expect, vi } from "vitest";
+import type { AssistantMessage, UserMessage } from "../../agents/pi-ai-contract.js";
+import { readTranscriptStateForSession } from "../../agents/transcript/transcript-state.js";
 import type { SessionEntry } from "../../config/sessions.js";
+import { replaceSqliteSessionTranscriptEvents } from "../../config/sessions/transcript-store.sqlite.js";
 import type { InternalHookEvent } from "../../hooks/internal-hooks.js";
 import { resetSystemEventsForTest } from "../../infra/system-events.js";
 import { startGatewayServerHarness, type GatewayServerHarness } from "../server.e2e-ws-harness.js";
+import { captureCompactionCheckpointSnapshotAsync } from "../session-compaction-checkpoints.js";
 import {
   connectOk,
   embeddedRunMock,
   installGatewayTestHooks,
   piSdkMock,
   rpcReq,
-  testState,
-  writeSessionStore,
+  seedGatewaySessionEntries,
 } from "../test-helpers.js";
 
 let sessionManagerModulePromise:
-  | Promise<typeof import("@mariozechner/pi-coding-agent")>
+  | Promise<typeof import("../../agents/transcript/session-transcript-contract.js")>
   | undefined;
 let gatewayConfigModulePromise: Promise<typeof import("../../config/config.js")> | undefined;
 
 export async function getSessionManagerModule() {
-  sessionManagerModulePromise ??= import("@mariozechner/pi-coding-agent");
+  sessionManagerModulePromise ??= import("../../agents/transcript/session-transcript-contract.js");
   return await sessionManagerModulePromise;
 }
 
@@ -244,17 +245,17 @@ export function setupGatewaySessionsTestHarness() {
   installGatewayTestHooks({ scope: "suite" });
 
   let harness: GatewayServerHarness;
-  let sharedSessionStoreDir: string;
-  let sessionStoreCaseSeq = 0;
+  let sharedSessionFixtureDir: string;
+  let sessionFixtureCaseSeq = 0;
 
   beforeAll(async () => {
     harness = await startGatewayServerHarness();
-    sharedSessionStoreDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-sessions-"));
+    sharedSessionFixtureDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-sessions-"));
   });
 
   afterAll(async () => {
     await harness.close();
-    await fs.rm(sharedSessionStoreDir, { recursive: true, force: true });
+    await fs.rm(sharedSessionFixtureDir, { recursive: true, force: true });
   });
 
   beforeEach(async () => {
@@ -296,39 +297,48 @@ export function setupGatewaySessionsTestHarness() {
   const openClient = async (opts?: Parameters<typeof connectOk>[1]) =>
     await harness.openClient(opts);
 
-  async function createSessionStoreDir() {
-    const dir = path.join(sharedSessionStoreDir, `case-${sessionStoreCaseSeq++}`);
+  async function createSessionFixtureDir() {
+    const dir = path.join(sharedSessionFixtureDir, `case-${sessionFixtureCaseSeq++}`);
     await fs.mkdir(dir, { recursive: true });
-    const storePath = path.join(dir, "sessions.json");
-    testState.sessionStorePath = storePath;
-    return { dir, storePath };
+    return { dir };
   }
 
   async function seedActiveMainSession() {
-    const { dir, storePath } = await createSessionStoreDir();
+    const { dir } = await createSessionFixtureDir();
     await writeSingleLineSession(dir, "sess-main", "hello");
-    await writeSessionStore({
+    await seedGatewaySessionEntries({
       entries: {
         main: sessionStoreEntry("sess-main"),
       },
     });
-    return { dir, storePath };
+    return { dir };
   }
 
   return {
-    createSessionStoreDir,
+    createSessionFixtureDir,
     getHarness: () => harness,
     openClient,
     seedActiveMainSession,
   };
 }
 
-export async function writeSingleLineSession(dir: string, sessionId: string, content: string) {
-  await fs.writeFile(
-    path.join(dir, `${sessionId}.jsonl`),
-    `${JSON.stringify({ role: "user", content })}\n`,
-    "utf-8",
-  );
+export async function writeSingleLineSession(
+  _dir: string,
+  sessionId: string,
+  content: string,
+  opts: { agentId?: string } = {},
+): Promise<void> {
+  replaceSqliteSessionTranscriptEvents({
+    agentId: opts.agentId ?? "main",
+    sessionId,
+    events: [
+      {
+        type: "message",
+        id: `${sessionId}-message`,
+        message: { role: "user", content },
+      },
+    ],
+  });
 }
 
 export function sessionStoreEntry(sessionId: string, overrides: Partial<SessionEntry> = {}) {
@@ -341,7 +351,7 @@ export function sessionStoreEntry(sessionId: string, overrides: Partial<SessionE
 
 export async function createCheckpointFixture(dir: string) {
   const { SessionManager } = await getSessionManagerModule();
-  const session = SessionManager.create(dir, dir);
+  const session = SessionManager.create(dir);
   const userMessage: UserMessage = {
     role: "user",
     content: "before compaction",
@@ -376,16 +386,26 @@ export async function createCheckpointFixture(dir: string) {
   if (!preCompactionLeafId) {
     throw new Error("expected persisted session leaf before compaction");
   }
-  const sessionFile = session.getSessionFile();
-  if (!sessionFile) {
-    throw new Error("expected persisted session file");
+  const header = session.getHeader();
+  if (!header?.id) {
+    throw new Error("expected persisted session header");
   }
-  const preCompactionSessionFile = path.join(
-    dir,
-    `${path.parse(sessionFile).name}.checkpoint-test.jsonl`,
-  );
-  fsSync.copyFileSync(sessionFile, preCompactionSessionFile);
-  const preCompactionSession = SessionManager.open(preCompactionSessionFile, dir);
+  const checkpointSnapshot = await captureCompactionCheckpointSnapshotAsync({
+    agentId: "main",
+    sessionId: header.id,
+    sessionManager: session,
+  });
+  if (!checkpointSnapshot?.sessionId) {
+    throw new Error("expected persisted checkpoint snapshot");
+  }
+  const preCompactionSession = await readTranscriptStateForSession({
+    agentId: checkpointSnapshot.agentId,
+    sessionId: checkpointSnapshot.sessionId,
+  });
+  const preCompactionSessionId = preCompactionSession.getHeader()?.id;
+  if (!preCompactionSessionId) {
+    throw new Error("expected pre-compaction checkpoint session id");
+  }
   session.appendCompaction("checkpoint summary", preCompactionLeafId, 123, { ok: true });
   const postCompactionLeafId = session.getLeafId();
   if (!postCompactionLeafId) {
@@ -394,9 +414,8 @@ export async function createCheckpointFixture(dir: string) {
   return {
     session,
     sessionId: session.getSessionId(),
-    sessionFile,
     preCompactionSession,
-    preCompactionSessionFile,
+    preCompactionSessionId,
     preCompactionLeafId,
     postCompactionLeafId,
   };

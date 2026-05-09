@@ -58,8 +58,13 @@ export type QaScenarioRuntimeDeps = {
   readConfigSnapshot: QaScenarioRuntimeFunction;
   createSession: QaScenarioRuntimeFunction;
   readEffectiveTools: QaScenarioRuntimeFunction;
+  readQaCommitmentStore: QaScenarioRuntimeFunction;
+  readQaCrestodianAuditEntries: QaScenarioRuntimeFunction;
   readSkillStatus: QaScenarioRuntimeFunction;
-  readRawQaSessionStore: QaScenarioRuntimeFunction;
+  readRawQaSessionEntries: QaScenarioRuntimeFunction;
+  setQaActiveMemorySessionDisabled: QaScenarioRuntimeFunction;
+  seedQaCommitmentStore: QaScenarioRuntimeFunction;
+  seedQaSessionTranscript: QaScenarioRuntimeFunction;
   runQaCli: QaScenarioRuntimeFunction;
   extractMediaPathFromText: QaScenarioRuntimeFunction;
   resolveGeneratedImagePath: QaScenarioRuntimeFunction;
@@ -78,7 +83,6 @@ export type QaScenarioRuntimeDeps = {
   handleQaAction: QaScenarioRuntimeFunction;
   extractQaToolPayload: QaScenarioRuntimeFunction;
   formatMemoryDreamingDay: QaScenarioRuntimeFunction;
-  resolveSessionTranscriptsDirForAgent: QaScenarioRuntimeFunction;
   buildAgentSessionKey: QaScenarioRuntimeFunction;
   normalizeLowercaseStringOrEmpty: QaScenarioRuntimeFunction;
   formatErrorMessage: QaScenarioRuntimeFunction;
@@ -143,8 +147,13 @@ type QaScenarioRuntimeApi<
   readConfigSnapshot: TDeps["readConfigSnapshot"];
   createSession: TDeps["createSession"];
   readEffectiveTools: TDeps["readEffectiveTools"];
+  readQaCommitmentStore: TDeps["readQaCommitmentStore"];
+  readQaCrestodianAuditEntries: TDeps["readQaCrestodianAuditEntries"];
   readSkillStatus: TDeps["readSkillStatus"];
-  readRawQaSessionStore: TDeps["readRawQaSessionStore"];
+  readRawQaSessionEntries: TDeps["readRawQaSessionEntries"];
+  setQaActiveMemorySessionDisabled: TDeps["setQaActiveMemorySessionDisabled"];
+  seedQaCommitmentStore: TDeps["seedQaCommitmentStore"];
+  seedQaSessionTranscript: TDeps["seedQaSessionTranscript"];
   runQaCli: TDeps["runQaCli"];
   extractMediaPathFromText: TDeps["extractMediaPathFromText"];
   resolveGeneratedImagePath: TDeps["resolveGeneratedImagePath"];
@@ -163,7 +172,6 @@ type QaScenarioRuntimeApi<
   handleQaAction: TDeps["handleQaAction"];
   extractQaToolPayload: TDeps["extractQaToolPayload"];
   formatMemoryDreamingDay: TDeps["formatMemoryDreamingDay"];
-  resolveSessionTranscriptsDirForAgent: TDeps["resolveSessionTranscriptsDirForAgent"];
   buildAgentSessionKey: TDeps["buildAgentSessionKey"];
   normalizeLowercaseStringOrEmpty: TDeps["normalizeLowercaseStringOrEmpty"];
   formatErrorMessage: TDeps["formatErrorMessage"];
@@ -243,8 +251,13 @@ export function createQaScenarioRuntimeApi<
     readConfigSnapshot: params.deps.readConfigSnapshot,
     createSession: params.deps.createSession,
     readEffectiveTools: params.deps.readEffectiveTools,
+    readQaCommitmentStore: params.deps.readQaCommitmentStore,
+    readQaCrestodianAuditEntries: params.deps.readQaCrestodianAuditEntries,
     readSkillStatus: params.deps.readSkillStatus,
-    readRawQaSessionStore: params.deps.readRawQaSessionStore,
+    readRawQaSessionEntries: params.deps.readRawQaSessionEntries,
+    setQaActiveMemorySessionDisabled: params.deps.setQaActiveMemorySessionDisabled,
+    seedQaCommitmentStore: params.deps.seedQaCommitmentStore,
+    seedQaSessionTranscript: params.deps.seedQaSessionTranscript,
     runQaCli: params.deps.runQaCli,
     extractMediaPathFromText: params.deps.extractMediaPathFromText,
     resolveGeneratedImagePath: params.deps.resolveGeneratedImagePath,
@@ -263,7 +276,6 @@ export function createQaScenarioRuntimeApi<
     handleQaAction: params.deps.handleQaAction,
     extractQaToolPayload: params.deps.extractQaToolPayload,
     formatMemoryDreamingDay: params.deps.formatMemoryDreamingDay,
-    resolveSessionTranscriptsDirForAgent: params.deps.resolveSessionTranscriptsDirForAgent,
     buildAgentSessionKey: params.deps.buildAgentSessionKey,
     normalizeLowercaseStringOrEmpty: params.deps.normalizeLowercaseStringOrEmpty,
     formatErrorMessage: params.deps.formatErrorMessage,

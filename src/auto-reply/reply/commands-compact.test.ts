@@ -15,12 +15,10 @@ vi.mock("./commands-compact.runtime.js", () => ({
   incrementCompactionCount: vi.fn(),
   isEmbeddedPiRunActive: vi.fn().mockReturnValue(false),
   resolveFreshSessionTotalTokens: vi.fn(() => 12_345),
-  resolveSessionFilePath: vi.fn(() => "/tmp/session.json"),
-  resolveSessionFilePathOptions: vi.fn(() => ({})),
   waitForEmbeddedPiRunEnd: vi.fn().mockResolvedValue(undefined),
 }));
 
-const { compactEmbeddedPiSession, incrementCompactionCount, resolveSessionFilePathOptions } =
+const { compactEmbeddedPiSession, incrementCompactionCount } =
   await import("./commands-compact.runtime.js");
 const { handleCompactCommand } = await import("./commands-compact.js");
 
@@ -105,7 +103,7 @@ describe("handleCompactCommand", () => {
         ...buildCompactParams("/compact", {
           commands: { text: true },
           channels: { whatsapp: { allowFrom: ["*"] } },
-          session: { store: "/tmp/openclaw-session-store.json" },
+          session: {},
         } as OpenClawConfig),
         ctx: {
           Provider: "whatsapp",
@@ -155,7 +153,7 @@ describe("handleCompactCommand", () => {
     );
   });
 
-  it("uses the canonical session agent when resolving the compaction session file", async () => {
+  it("uses the canonical session agent when compacting the SQLite session", async () => {
     vi.mocked(compactEmbeddedPiSession).mockResolvedValueOnce({
       ok: true,
       compacted: false,
@@ -167,7 +165,7 @@ describe("handleCompactCommand", () => {
         ...buildCompactParams("/compact", {
           commands: { text: true },
           channels: { whatsapp: { allowFrom: ["*"] } },
-          session: { store: "/tmp/openclaw-session-store.json" },
+          session: {},
         } as OpenClawConfig),
         agentId: "main",
         sessionKey: "agent:target:whatsapp:direct:12345",
@@ -183,10 +181,12 @@ describe("handleCompactCommand", () => {
       sessionKey: "agent:target:whatsapp:direct:12345",
       config: expect.any(Object),
     });
-    expect(vi.mocked(resolveSessionFilePathOptions)).toHaveBeenCalledWith({
-      agentId: "target",
-      storePath: undefined,
-    });
+    expect(vi.mocked(compactEmbeddedPiSession)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: "target",
+        sessionId: "session-1",
+      }),
+    );
   });
 
   it("uses the canonical session agent directory for compaction runtime inputs", async () => {

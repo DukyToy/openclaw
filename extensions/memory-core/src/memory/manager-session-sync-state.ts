@@ -1,21 +1,26 @@
 import { type MemorySourceFileStateRow } from "./manager-source-state.js";
 
+export type MemorySessionSyncScope = {
+  agentId: string;
+  sessionId: string;
+};
+
 export function resolveMemorySessionSyncPlan(params: {
   needsFullReindex: boolean;
-  files: string[];
-  targetSessionFiles: Set<string> | null;
-  sessionsDirtyFiles: Set<string>;
+  files: MemorySessionSyncScope[];
+  targetSessionTranscriptKeys: Set<string> | null;
+  dirtySessionTranscripts: Set<string>;
   existingRows?: MemorySourceFileStateRow[] | null;
-  sessionPathForFile: (file: string) => string;
+  sessionSourceKeyForTranscript: (scope: MemorySessionSyncScope) => string;
 }): {
   activePaths: Set<string> | null;
   existingRows: MemorySourceFileStateRow[] | null;
   existingHashes: Map<string, string> | null;
   indexAll: boolean;
 } {
-  const activePaths = params.targetSessionFiles
+  const activePaths = params.targetSessionTranscriptKeys
     ? null
-    : new Set(params.files.map((file) => params.sessionPathForFile(file)));
+    : new Set(params.files.map((file) => params.sessionSourceKeyForTranscript(file)));
   const existingRows = activePaths === null ? null : (params.existingRows ?? []);
   return {
     activePaths,
@@ -23,7 +28,7 @@ export function resolveMemorySessionSyncPlan(params: {
     existingHashes: existingRows ? new Map(existingRows.map((row) => [row.path, row.hash])) : null,
     indexAll:
       params.needsFullReindex ||
-      Boolean(params.targetSessionFiles) ||
-      params.sessionsDirtyFiles.size === 0,
+      Boolean(params.targetSessionTranscriptKeys) ||
+      params.dirtySessionTranscripts.size === 0,
   };
 }

@@ -1,11 +1,14 @@
-import path from "node:path";
-import { resolveStateDir } from "../config/paths.js";
 import {
   classifySessionKeyShape,
   isValidAgentId,
   normalizeAgentId,
 } from "../routing/session-key.js";
-import { createAsyncLock, tryReadJson, writeJson } from "./json-files.js";
+import type { OpenClawStateDatabaseOptions } from "../state/openclaw-state-db.js";
+import {
+  readOpenClawStateKvJson,
+  writeOpenClawStateKvJson,
+  type OpenClawStateJsonValue,
+} from "../state/openclaw-state-kv.js";
 
 type VoiceWakeRouteTarget =
   | { mode: "current"; agentId?: undefined; sessionKey?: undefined }
@@ -26,6 +29,8 @@ export type VoiceWakeRoutingConfig = {
 
 const MAX_VOICEWAKE_ROUTES = 32;
 const MAX_VOICEWAKE_TRIGGER_LENGTH = 64;
+const VOICEWAKE_ROUTING_SCOPE = "voicewake";
+const VOICEWAKE_ROUTING_CONFIG_KEY = "routing";
 
 const DEFAULT_ROUTING: VoiceWakeRoutingConfig = {
   version: 1,
@@ -34,9 +39,8 @@ const DEFAULT_ROUTING: VoiceWakeRoutingConfig = {
   updatedAtMs: 0,
 };
 
-function resolvePath(baseDir?: string) {
-  const root = baseDir ?? resolveStateDir();
-  return path.join(root, "settings", "voicewake-routing.json");
+function sqliteOptionsForBaseDir(baseDir: string | undefined): OpenClawStateDatabaseOptions {
+  return baseDir ? { env: { ...process.env, OPENCLAW_STATE_DIR: baseDir } } : {};
 }
 
 export function normalizeVoiceWakeTriggerWord(value: string): string {
@@ -259,13 +263,14 @@ export function normalizeVoiceWakeRoutingConfig(input: unknown): VoiceWakeRoutin
   };
 }
 
-const withLock = createAsyncLock();
-
 export async function loadVoiceWakeRoutingConfig(
   baseDir?: string,
 ): Promise<VoiceWakeRoutingConfig> {
-  const filePath = resolvePath(baseDir);
-  const existing = await tryReadJson<unknown>(filePath);
+  const existing = readOpenClawStateKvJson(
+    VOICEWAKE_ROUTING_SCOPE,
+    VOICEWAKE_ROUTING_CONFIG_KEY,
+    sqliteOptionsForBaseDir(baseDir),
+  );
   if (!existing) {
     return { ...DEFAULT_ROUTING };
   }
@@ -277,15 +282,29 @@ export async function setVoiceWakeRoutingConfig(
   baseDir?: string,
 ): Promise<VoiceWakeRoutingConfig> {
   const normalized = normalizeVoiceWakeRoutingConfig(config);
-  const filePath = resolvePath(baseDir);
-  return await withLock(async () => {
-    const next: VoiceWakeRoutingConfig = {
-      ...normalized,
-      updatedAtMs: Date.now(),
-    };
-    await writeJson(filePath, next);
-    return next;
-  });
+  const next: VoiceWakeRoutingConfig = {
+    ...normalized,
+    updatedAtMs: Date.now(),
+  };
+  writeOpenClawStateKvJson<OpenClawStateJsonValue>(
+    VOICEWAKE_ROUTING_SCOPE,
+    VOICEWAKE_ROUTING_CONFIG_KEY,
+    next as unknown as OpenClawStateJsonValue,
+    sqliteOptionsForBaseDir(baseDir),
+  );
+  return next;
+}
+
+export function writeVoiceWakeRoutingConfigSnapshot(
+  config: VoiceWakeRoutingConfig,
+  baseDir?: string,
+): void {
+  writeOpenClawStateKvJson<OpenClawStateJsonValue>(
+    VOICEWAKE_ROUTING_SCOPE,
+    VOICEWAKE_ROUTING_CONFIG_KEY,
+    config as unknown as OpenClawStateJsonValue,
+    sqliteOptionsForBaseDir(baseDir),
+  );
 }
 
 type VoiceWakeResolvedRoute = { mode: "current" } | { agentId: string } | { sessionKey: string };

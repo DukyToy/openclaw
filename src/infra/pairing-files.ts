@@ -1,16 +1,48 @@
-import path from "node:path";
-import { resolveStateDir } from "../config/paths.js";
+import type { OpenClawStateDatabaseOptions } from "../state/openclaw-state-db.js";
+import {
+  readOpenClawStateKvJson,
+  writeOpenClawStateKvJson,
+  type OpenClawStateJsonValue,
+} from "../state/openclaw-state-kv.js";
 
-export { createAsyncLock, readJsonIfExists, tryReadJson, writeJson } from "./json-files.js";
+export { createAsyncLock } from "./json-files.js";
 
-export function resolvePairingPaths(baseDir: string | undefined, subdir: string) {
-  const root = baseDir ?? resolveStateDir();
-  const dir = path.join(root, subdir);
-  return {
-    dir,
-    pendingPath: path.join(dir, "pending.json"),
-    pairedPath: path.join(dir, "paired.json"),
-  };
+const PAIRING_STATE_SCOPE_PREFIX = "pairing";
+
+function sqliteOptionsForBaseDir(baseDir: string | undefined): OpenClawStateDatabaseOptions {
+  return baseDir ? { env: { ...process.env, OPENCLAW_STATE_DIR: baseDir } } : {};
+}
+
+function pairingStateScope(subdir: string): string {
+  return `${PAIRING_STATE_SCOPE_PREFIX}.${subdir}`;
+}
+
+export function readPairingStateRecord<T>(params: {
+  baseDir?: string;
+  subdir: string;
+  key: string;
+}): Record<string, T> {
+  return coercePairingStateRecord<T>(
+    readOpenClawStateKvJson(
+      pairingStateScope(params.subdir),
+      params.key,
+      sqliteOptionsForBaseDir(params.baseDir),
+    ),
+  );
+}
+
+export function writePairingStateRecord<T>(params: {
+  baseDir?: string;
+  subdir: string;
+  key: string;
+  value: Record<string, T>;
+}): void {
+  writeOpenClawStateKvJson<OpenClawStateJsonValue>(
+    pairingStateScope(params.subdir),
+    params.key,
+    params.value as unknown as OpenClawStateJsonValue,
+    sqliteOptionsForBaseDir(params.baseDir),
+  );
 }
 
 export function coercePairingStateRecord<T>(value: unknown): Record<string, T> {

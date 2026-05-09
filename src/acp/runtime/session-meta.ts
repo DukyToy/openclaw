@@ -1,7 +1,10 @@
 import { getRuntimeConfig } from "../../config/config.js";
-import { resolveStorePath } from "../../config/sessions/paths.js";
-import { loadSessionStore } from "../../config/sessions/store-load.js";
-import { resolveAllAgentSessionStoreTargets } from "../../config/sessions/targets.js";
+import {
+  getSessionEntry,
+  listSessionEntries,
+  upsertSessionEntry,
+} from "../../config/sessions/store.js";
+import { resolveAllAgentSessionDatabaseTargets } from "../../config/sessions/targets.js";
 import {
   mergeSessionEntry,
   type SessionAcpMeta,
@@ -11,26 +14,17 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { parseAgentSessionKey } from "../../routing/session-key.js";
 import { normalizeLowercaseStringOrEmpty } from "../../shared/string-coerce.js";
 
-let sessionStoreRuntimePromise:
-  | Promise<typeof import("../../config/sessions/store.runtime.js")>
-  | undefined;
-
-function loadSessionStoreRuntime() {
-  sessionStoreRuntimePromise ??= import("../../config/sessions/store.runtime.js");
-  return sessionStoreRuntimePromise;
-}
-
 export type AcpSessionStoreEntry = {
   cfg: OpenClawConfig;
-  storePath: string;
+  agentId?: string;
   sessionKey: string;
-  storeSessionKey: string;
+  rowSessionKey: string;
   entry?: SessionEntry;
   acp?: SessionAcpMeta;
-  storeReadFailed?: boolean;
+  readFailed?: boolean;
 };
 
-function resolveStoreSessionKey(store: Record<string, SessionEntry>, sessionKey: string): string {
+function resolveRowSessionKey(store: Record<string, SessionEntry>, sessionKey: string): string {
   const normalized = sessionKey.trim();
   if (!normalized) {
     return "";
@@ -50,16 +44,37 @@ function resolveStoreSessionKey(store: Record<string, SessionEntry>, sessionKey:
   return lower;
 }
 
-export function resolveSessionStorePathForAcp(params: {
-  sessionKey: string;
-  cfg?: OpenClawConfig;
-}): { cfg: OpenClawConfig; storePath: string } {
+function readSessionEntryWithAlias(params: { agentId: string; sessionKey: string }): {
+  rowSessionKey: string;
+  entry?: SessionEntry;
+  readFailed?: boolean;
+} {
+  try {
+    const entry = getSessionEntry(params);
+    if (entry) {
+      return { rowSessionKey: params.sessionKey, entry };
+    }
+    const store: Record<string, SessionEntry> = {};
+    for (const row of listSessionEntries({ agentId: params.agentId })) {
+      store[row.sessionKey] = row.entry;
+    }
+    const rowSessionKey = resolveRowSessionKey(store, params.sessionKey);
+    return {
+      rowSessionKey,
+      entry: store[rowSessionKey],
+    };
+  } catch {
+    return { rowSessionKey: params.sessionKey, readFailed: true };
+  }
+}
+
+function resolveSessionAgentForAcp(params: { sessionKey: string; cfg?: OpenClawConfig }): {
+  cfg: OpenClawConfig;
+  agentId?: string;
+} {
   const cfg = params.cfg ?? getRuntimeConfig();
   const parsed = parseAgentSessionKey(params.sessionKey);
-  const storePath = resolveStorePath(cfg.session?.store, {
-    agentId: parsed?.agentId,
-  });
-  return { cfg, storePath };
+  return { cfg, agentId: parsed?.agentId };
 }
 
 export function readAcpSessionEntry(params: {
@@ -70,28 +85,27 @@ export function readAcpSessionEntry(params: {
   if (!sessionKey) {
     return null;
   }
-  const { cfg, storePath } = resolveSessionStorePathForAcp({
+  const { cfg, agentId } = resolveSessionAgentForAcp({
     sessionKey,
     cfg: params.cfg,
   });
-  let store: Record<string, SessionEntry>;
-  let storeReadFailed = false;
-  try {
-    store = loadSessionStore(storePath);
-  } catch {
-    storeReadFailed = true;
-    store = {};
+  let rowSessionKey = sessionKey;
+  let entry: SessionEntry | undefined;
+  let readFailed = false;
+  if (agentId) {
+    const resolved = readSessionEntryWithAlias({ agentId, sessionKey });
+    rowSessionKey = resolved.rowSessionKey;
+    entry = resolved.entry;
+    readFailed = resolved.readFailed === true;
   }
-  const storeSessionKey = resolveStoreSessionKey(store, sessionKey);
-  const entry = store[storeSessionKey];
   return {
     cfg,
-    storePath,
+    agentId,
     sessionKey,
-    storeSessionKey,
+    rowSessionKey,
     entry,
     acp: entry?.acp,
-    storeReadFailed,
+    readFailed,
   };
 }
 
@@ -100,29 +114,31 @@ export async function listAcpSessionEntries(params: {
   env?: NodeJS.ProcessEnv;
 }): Promise<AcpSessionStoreEntry[]> {
   const cfg = params.cfg ?? getRuntimeConfig();
-  const storeTargets = await resolveAllAgentSessionStoreTargets(
+  const storeTargets = await resolveAllAgentSessionDatabaseTargets(
     cfg,
     params.env ? { env: params.env } : undefined,
   );
   const entries: AcpSessionStoreEntry[] = [];
 
   for (const target of storeTargets) {
-    const storePath = target.storePath;
-    let store: Record<string, SessionEntry>;
+    let rows: Array<{ sessionKey: string; entry: SessionEntry }>;
     try {
-      store = loadSessionStore(storePath);
+      rows = listSessionEntries({
+        agentId: target.agentId,
+        ...(params.env ? { env: params.env } : {}),
+      });
     } catch {
       continue;
     }
-    for (const [sessionKey, entry] of Object.entries(store)) {
+    for (const { sessionKey, entry } of rows) {
       if (!entry?.acp) {
         continue;
       }
       entries.push({
         cfg,
-        storePath,
+        agentId: target.agentId,
         sessionKey,
-        storeSessionKey: sessionKey,
+        rowSessionKey: sessionKey,
         entry,
         acp: entry.acp,
       });
@@ -144,36 +160,32 @@ export async function upsertAcpSessionMeta(params: {
   if (!sessionKey) {
     return null;
   }
-  const { storePath } = resolveSessionStorePathForAcp({
+  const agentId = parseAgentSessionKey(sessionKey)?.agentId;
+  if (!agentId) {
+    return null;
+  }
+  const { rowSessionKey, entry: currentEntry } = readSessionEntryWithAlias({
+    agentId,
     sessionKey,
-    cfg: params.cfg,
   });
-  const { updateSessionStore } = await loadSessionStoreRuntime();
-  return await updateSessionStore(
-    storePath,
-    (store) => {
-      const storeSessionKey = resolveStoreSessionKey(store, sessionKey);
-      const currentEntry = store[storeSessionKey];
-      const nextMeta = params.mutate(currentEntry?.acp, currentEntry);
-      if (nextMeta === undefined) {
-        return currentEntry ?? null;
-      }
-      if (nextMeta === null && !currentEntry) {
-        return null;
-      }
+  const nextMeta = params.mutate(currentEntry?.acp, currentEntry);
+  if (nextMeta === undefined) {
+    return currentEntry ?? null;
+  }
+  if (nextMeta === null && !currentEntry) {
+    return null;
+  }
 
-      const nextEntry = mergeSessionEntry(currentEntry, {
-        acp: nextMeta ?? undefined,
-      });
-      if (nextMeta === null) {
-        delete nextEntry.acp;
-      }
-      store[storeSessionKey] = nextEntry;
-      return nextEntry;
-    },
-    {
-      activeSessionKey: normalizeLowercaseStringOrEmpty(sessionKey),
-      allowDropAcpMetaSessionKeys: [sessionKey],
-    },
-  );
+  const nextEntry = mergeSessionEntry(currentEntry, {
+    acp: nextMeta ?? undefined,
+  });
+  if (nextMeta === null) {
+    delete nextEntry.acp;
+  }
+  upsertSessionEntry({
+    agentId,
+    sessionKey: rowSessionKey,
+    entry: nextEntry,
+  });
+  return nextEntry;
 }

@@ -1,5 +1,5 @@
-import type { AgentTool, AgentToolResult } from "@mariozechner/pi-agent-core";
 import type { TSchema } from "typebox";
+import type { AgentTool, AgentToolResult } from "../../agents/agent-core-contract.js";
 import type { ReplyPayload } from "../../auto-reply/reply-payload.js";
 import type { MsgContext } from "../../auto-reply/templating.js";
 import type { MarkdownTableMode } from "../../config/types.base.js";
@@ -24,7 +24,7 @@ export type ChannelExposure = {
 export type ChannelOutboundTargetMode = "explicit" | "implicit" | "heartbeat";
 
 /** Agent tool registered by a channel plugin. */
-export type ChannelAgentTool = AgentTool<TSchema, unknown> & {
+export type ChannelAgentTool = AgentTool & {
   ownerOnly?: boolean;
 };
 
@@ -152,12 +152,40 @@ export type ChannelHeartbeatDeps = {
   hasActiveWebListener?: (accountId?: string) => boolean;
 };
 
-export type ChannelLegacyStateMigrationPlan = {
+export type ChannelLegacyStateMigrationApplyResult = {
+  changes: string[];
+  warnings: string[];
+};
+
+export type ChannelLegacyStateMigrationApplyContext = {
+  cfg: OpenClawConfig;
+  env: NodeJS.ProcessEnv;
+  stateDir: string;
+  oauthDir: string;
+};
+
+export type ChannelLegacyStateMigrationFilePlan = {
   kind: "copy" | "move";
   label: string;
   sourcePath: string;
   targetPath: string;
 };
+
+export type ChannelLegacyStateMigrationCustomPlan = {
+  kind: "custom";
+  label: string;
+  sourcePath: string;
+  targetPath?: string;
+  targetTable?: string;
+  recordCount?: number;
+  apply: (
+    context: ChannelLegacyStateMigrationApplyContext,
+  ) => ChannelLegacyStateMigrationApplyResult | Promise<ChannelLegacyStateMigrationApplyResult>;
+};
+
+export type ChannelLegacyStateMigrationPlan =
+  | ChannelLegacyStateMigrationFilePlan
+  | ChannelLegacyStateMigrationCustomPlan;
 
 /** User-facing metadata used in docs, pickers, and setup surfaces. */
 export type ChannelMeta = {
@@ -487,13 +515,7 @@ export type ChannelMessagingAdapter = {
     sessionKey: string;
     ctx: MsgContext;
   }) => string | undefined;
-  deriveLegacySessionChatType?: (sessionKey: string) => "direct" | "group" | "channel" | undefined;
-  isLegacyGroupSessionKey?: (key: string) => boolean;
-  canonicalizeLegacySessionKey?: (params: {
-    key: string;
-    agentId: string;
-  }) => string | null | undefined;
-  resolveLegacyGroupSessionKey?: (ctx: MsgContext) => {
+  resolveGroupSessionKey?: (ctx: MsgContext) => {
     key: string;
     channel: string;
     id: string;
@@ -753,7 +775,7 @@ export type ChannelMessageActionAdapter = {
    * Prefer this for channel-specific poll semantics or extra poll parameters.
    * Core only parses the shared poll model when falling back to `outbound.sendPoll`.
    */
-  handleAction?: (ctx: ChannelMessageActionContext) => Promise<AgentToolResult<unknown>>;
+  handleAction?: (ctx: ChannelMessageActionContext) => Promise<AgentToolResult>;
 };
 
 export type ChannelPollResult = {

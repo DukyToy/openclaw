@@ -62,12 +62,14 @@ src/agents/
 │   ├── model.ts                   # Model resolution via ModelRegistry
 │   ├── runs.ts                    # Active run tracking, abort, queue
 │   ├── sandbox-info.ts            # Sandbox info for system prompt
-│   ├── session-manager-cache.ts   # SessionManager instance caching
-│   ├── session-manager-init.ts    # Session file initialization
 │   ├── system-prompt.ts           # System prompt builder
 │   ├── tool-split.ts              # Split tools into builtIn vs custom
 │   ├── types.ts                   # EmbeddedPiAgentMeta, EmbeddedPiRunResult
 │   └── utils.ts                   # ThinkLevel mapping, error description
+├── transcript/
+│   ├── session-transcript-contract.ts # OpenClaw-owned transcript/session types
+│   ├── session-manager.ts         # OpenClaw-owned SQLite-backed SessionManager
+│   └── transcript-state.ts        # SQLite-backed transcript state adapter
 ├── pi-embedded-subscribe.ts       # Session event subscription/dispatch
 ├── pi-embedded-subscribe.types.ts # SubscribeEmbeddedPiSessionParams
 ├── pi-embedded-subscribe.handlers.ts # Event handler factory
@@ -145,9 +147,9 @@ The main entry point is `runEmbeddedPiAgent()` in `pi-embedded-runner/run.ts`:
 import { runEmbeddedPiAgent } from "./agents/pi-embedded-runner.js";
 
 const result = await runEmbeddedPiAgent({
+  agentId: "main",
   sessionId: "user-123",
   sessionKey: "main:whatsapp:+1234567890",
-  sessionFile: "/path/to/session.jsonl",
   workspaceDir: "/path/to/workspace",
   config: openclawConfig,
   prompt: "Hello, how are you?",
@@ -298,25 +300,18 @@ applySystemPromptOverrideToSession(session, systemPromptOverride);
 
 ## Session management
 
-### Session files
+### Session transcripts
 
-Sessions are JSONL files with tree structure (id/parentId linking). Pi's `SessionManager` handles persistence:
+Sessions are SQLite-backed event streams with tree structure (id/parentId linking). JSONL is legacy doctor-import/export/debug shape. OpenClaw owns the PI-compatible `SessionManager` shape behind `src/agents/transcript/session-transcript-contract.ts`:
 
 ```typescript
-const sessionManager = SessionManager.open(params.sessionFile);
+const sessionManager = openTranscriptSessionManager({
+  agentId: params.agentId,
+  sessionId: params.sessionId,
+});
 ```
 
 OpenClaw wraps this with `guardSessionManager()` for tool result safety.
-
-### Session caching
-
-`session-manager-cache.ts` caches SessionManager instances to avoid repeated file parsing:
-
-```typescript
-await prewarmSessionFile(params.sessionFile);
-sessionManager = SessionManager.open(params.sessionFile);
-trackSessionManagerAccess(params.sessionFile);
-```
 
 ### History limiting
 
@@ -333,7 +328,7 @@ compaction:
 
 ```typescript
 const compactResult = await compactEmbeddedPiSessionDirect({
-  sessionId, sessionFile, provider, model, ...
+  agentId, sessionId, provider, model, ...
 });
 ```
 
@@ -525,15 +520,15 @@ This provides the interactive terminal experience similar to pi's native mode.
 
 ## Key differences from Pi CLI
 
-| Aspect          | Pi CLI                  | OpenClaw Embedded                                                                              |
-| --------------- | ----------------------- | ---------------------------------------------------------------------------------------------- |
-| Invocation      | `pi` command / RPC      | SDK via `createAgentSession()`                                                                 |
-| Tools           | Default coding tools    | Custom OpenClaw tool suite                                                                     |
-| System prompt   | AGENTS.md + prompts     | Dynamic per-channel/context                                                                    |
-| Session storage | `~/.pi/agent/sessions/` | `~/.openclaw/agents/<agentId>/sessions/` (or `$OPENCLAW_STATE_DIR/agents/<agentId>/sessions/`) |
-| Auth            | Single credential       | Multi-profile with rotation                                                                    |
-| Extensions      | Loaded from disk        | Programmatic + disk paths                                                                      |
-| Event handling  | TUI rendering           | Callback-based (onBlockReply, etc.)                                                            |
+| Aspect          | Pi CLI                  | OpenClaw Embedded                                                                                                   |
+| --------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Invocation      | `pi` command / RPC      | SDK via `createAgentSession()`                                                                                      |
+| Tools           | Default coding tools    | Custom OpenClaw tool suite                                                                                          |
+| System prompt   | AGENTS.md + prompts     | Dynamic per-channel/context                                                                                         |
+| Session storage | `~/.pi/agent/sessions/` | `$OPENCLAW_STATE_DIR/state/openclaw.sqlite` plus `$OPENCLAW_STATE_DIR/agents/<agentId>/agent/openclaw-agent.sqlite` |
+| Auth            | Single credential       | Multi-profile with rotation                                                                                         |
+| Extensions      | Loaded from disk        | Programmatic + disk paths                                                                                           |
+| Event handling  | TUI rendering           | Callback-based (onBlockReply, etc.)                                                                                 |
 
 ## Future considerations
 
@@ -550,7 +545,6 @@ Areas for potential rework:
 Pi integration coverage spans these suites:
 
 - `src/agents/pi-*.test.ts`
-- `src/agents/pi-auth-json.test.ts`
 - `src/agents/pi-embedded-*.test.ts`
 - `src/agents/pi-embedded-helpers*.test.ts`
 - `src/agents/pi-embedded-runner*.test.ts`

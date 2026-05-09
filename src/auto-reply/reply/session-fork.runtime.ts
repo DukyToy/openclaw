@@ -1,35 +1,36 @@
 import crypto from "node:crypto";
-import fs from "node:fs/promises";
-import path from "node:path";
 import {
   CURRENT_SESSION_VERSION,
   migrateSessionEntries,
-  parseSessionEntries,
   type FileEntry,
   type SessionEntry as PiSessionEntry,
   type SessionHeader,
-} from "@mariozechner/pi-coding-agent";
+} from "../../agents/transcript/session-transcript-contract.js";
 import { derivePromptTokens } from "../../agents/usage.js";
 import {
-  resolveSessionFilePath,
-  resolveSessionFilePathOptions,
-} from "../../config/sessions/paths.js";
+  loadSqliteSessionTranscriptEvents,
+  replaceSqliteSessionTranscriptEvents,
+  resolveSqliteSessionTranscriptScope,
+} from "../../config/sessions/transcript-store.sqlite.js";
 import {
   resolveFreshSessionTotalTokens,
   type SessionEntry as StoreSessionEntry,
 } from "../../config/sessions/types.js";
-import { readLatestRecentSessionUsageFromTranscriptAsync } from "../../gateway/session-utils.fs.js";
-import { readRegularFile } from "../../infra/fs-safe.js";
+import { readLatestRecentSessionUsageFromTranscriptAsync } from "../../gateway/session-transcript-readers.js";
 
 type ForkSourceTranscript = {
+  agentId: string;
   cwd: string;
-  sessionDir: string;
   leafId: string | null;
   branchEntries: PiSessionEntry[];
   labelsToWrite: Array<{ targetId: string; label: string; timestamp: string }>;
 };
 
 const FALLBACK_TRANSCRIPT_BYTES_PER_TOKEN = 4;
+
+function formatTranscriptParentReference(scope: { agentId: string; sessionId: string }): string {
+  return `agent-db:${scope.agentId}:transcript_events:${scope.sessionId}`;
+}
 
 function resolvePositiveTokenCount(value: number | undefined): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0
@@ -48,18 +49,23 @@ function maxPositiveTokenCount(...values: Array<number | undefined>): number | u
   return max;
 }
 
-async function estimateParentTranscriptTokensFromBytes(params: {
+async function estimateParentTranscriptTokensFromSqlite(params: {
   parentEntry: StoreSessionEntry;
-  storePath: string;
+  agentId: string;
 }): Promise<number | undefined> {
   try {
-    const filePath = resolveSessionFilePath(
-      params.parentEntry.sessionId,
-      params.parentEntry,
-      resolveSessionFilePathOptions({ storePath: params.storePath }),
+    const scope = resolveSqliteSessionTranscriptScope({
+      agentId: params.agentId,
+      sessionId: params.parentEntry.sessionId,
+    });
+    if (!scope) {
+      return undefined;
+    }
+    const size = loadSqliteSessionTranscriptEvents(scope).reduce(
+      (total, entry) => total + JSON.stringify(entry.event).length + 1,
+      0,
     );
-    const stat = await fs.stat(filePath);
-    return resolvePositiveTokenCount(Math.ceil(stat.size / FALLBACK_TRANSCRIPT_BYTES_PER_TOKEN));
+    return resolvePositiveTokenCount(Math.ceil(size / FALLBACK_TRANSCRIPT_BYTES_PER_TOKEN));
   } catch {
     return undefined;
   }
@@ -67,7 +73,7 @@ async function estimateParentTranscriptTokensFromBytes(params: {
 
 export async function resolveParentForkTokenCountRuntime(params: {
   parentEntry: StoreSessionEntry;
-  storePath: string;
+  agentId: string;
 }): Promise<number | undefined> {
   const freshPersistedTokens = resolveFreshSessionTotalTokens(params.parentEntry);
   if (typeof freshPersistedTokens === "number") {
@@ -75,13 +81,13 @@ export async function resolveParentForkTokenCountRuntime(params: {
   }
 
   const cachedTokens = resolvePositiveTokenCount(params.parentEntry.totalTokens);
-  const byteEstimateTokens = await estimateParentTranscriptTokensFromBytes(params);
+  const byteEstimateTokens = await estimateParentTranscriptTokensFromSqlite(params);
   try {
     const usage = await readLatestRecentSessionUsageFromTranscriptAsync(
-      params.parentEntry.sessionId,
-      params.storePath,
-      params.parentEntry.sessionFile,
-      undefined,
+      {
+        agentId: params.agentId,
+        sessionId: params.parentEntry.sessionId,
+      },
       1024 * 1024,
     );
     const promptTokens = resolvePositiveTokenCount(
@@ -167,11 +173,17 @@ function collectBranchLabels(params: {
   return labelsToWrite;
 }
 
-async function readForkSourceTranscript(
-  parentSessionFile: string,
-): Promise<ForkSourceTranscript | null> {
-  const raw = (await readRegularFile({ filePath: parentSessionFile })).buffer.toString("utf-8");
-  const fileEntries = parseSessionEntries(raw);
+async function readForkSourceTranscript(params: {
+  agentId: string;
+  sessionId: string;
+}): Promise<ForkSourceTranscript | null> {
+  const fileEntries = loadSqliteSessionTranscriptEvents({
+    agentId: params.agentId,
+    sessionId: params.sessionId,
+  }).map((entry) => entry.event as FileEntry);
+  if (fileEntries.length === 0) {
+    return null;
+  }
   migrateSessionEntries(fileEntries);
   const header =
     fileEntries.find((entry): entry is SessionHeader => entry.type === "session") ?? null;
@@ -183,8 +195,8 @@ async function readForkSourceTranscript(
     branchEntries.filter((entry) => entry.type !== "label").map((entry) => entry.id),
   );
   return {
+    agentId: params.agentId,
     cwd: header?.cwd ?? process.cwd(),
-    sessionDir: path.dirname(parentSessionFile),
     leafId,
     branchEntries,
     labelsToWrite: collectBranchLabels({ allEntries: entries, pathEntryIds }),
@@ -215,39 +227,34 @@ function buildBranchLabelEntries(params: {
 }
 
 async function writeForkHeaderOnly(params: {
-  parentSessionFile: string;
-  sessionDir: string;
+  parentTranscriptReference: string;
+  agentId: string;
   cwd: string;
-}): Promise<{ sessionId: string; sessionFile: string }> {
+}): Promise<{ sessionId: string }> {
   const sessionId = crypto.randomUUID();
   const timestamp = new Date().toISOString();
-  const fileTimestamp = timestamp.replace(/[:.]/g, "-");
-  const sessionFile = path.join(params.sessionDir, `${fileTimestamp}_${sessionId}.jsonl`);
   const header = {
     type: "session",
     version: CURRENT_SESSION_VERSION,
     id: sessionId,
     timestamp,
     cwd: params.cwd,
-    parentSession: params.parentSessionFile,
+    parentSession: params.parentTranscriptReference,
   } satisfies SessionHeader;
-  await fs.mkdir(path.dirname(sessionFile), { recursive: true });
-  await fs.writeFile(sessionFile, `${JSON.stringify(header)}\n`, {
-    encoding: "utf-8",
-    mode: 0o600,
-    flag: "wx",
+  replaceSqliteSessionTranscriptEvents({
+    agentId: params.agentId,
+    sessionId,
+    events: [header],
   });
-  return { sessionId, sessionFile };
+  return { sessionId };
 }
 
 async function writeBranchedSession(params: {
-  parentSessionFile: string;
+  parentTranscriptReference: string;
   source: ForkSourceTranscript;
-}): Promise<{ sessionId: string; sessionFile: string }> {
+}): Promise<{ sessionId: string }> {
   const sessionId = crypto.randomUUID();
   const timestamp = new Date().toISOString();
-  const fileTimestamp = timestamp.replace(/[:.]/g, "-");
-  const sessionFile = path.join(params.source.sessionDir, `${fileTimestamp}_${sessionId}.jsonl`);
   const pathWithoutLabels = params.source.branchEntries.filter((entry) => entry.type !== "label");
   const pathEntryIds = new Set(pathWithoutLabels.map((entry) => entry.id));
   const labelEntries = buildBranchLabelEntries({
@@ -261,50 +268,43 @@ async function writeBranchedSession(params: {
     id: sessionId,
     timestamp,
     cwd: params.source.cwd,
-    parentSession: params.parentSessionFile,
+    parentSession: params.parentTranscriptReference,
   } satisfies SessionHeader;
   const entries = [header, ...pathWithoutLabels, ...labelEntries];
   const hasAssistant = entries.some(
     (entry) => entry.type === "message" && entry.message.role === "assistant",
   );
   if (hasAssistant) {
-    await fs.mkdir(path.dirname(sessionFile), { recursive: true });
-    await fs.writeFile(
-      sessionFile,
-      `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`,
-      {
-        encoding: "utf-8",
-        mode: 0o600,
-        flag: "wx",
-      },
-    );
+    replaceSqliteSessionTranscriptEvents({
+      agentId: params.source.agentId,
+      sessionId,
+      events: entries,
+    });
   }
-  return { sessionId, sessionFile };
+  return { sessionId };
 }
 
 export async function forkSessionFromParentRuntime(params: {
   parentEntry: StoreSessionEntry;
   agentId: string;
-  sessionsDir: string;
-}): Promise<{ sessionId: string; sessionFile: string } | null> {
-  const parentSessionFile = resolveSessionFilePath(
-    params.parentEntry.sessionId,
-    params.parentEntry,
-    { agentId: params.agentId, sessionsDir: params.sessionsDir },
-  );
-  if (!parentSessionFile) {
-    return null;
-  }
+}): Promise<{ sessionId: string } | null> {
+  const parentTranscriptReference = formatTranscriptParentReference({
+    agentId: params.agentId,
+    sessionId: params.parentEntry.sessionId,
+  });
   try {
-    const source = await readForkSourceTranscript(parentSessionFile);
+    const source = await readForkSourceTranscript({
+      agentId: params.agentId,
+      sessionId: params.parentEntry.sessionId,
+    });
     if (!source) {
       return null;
     }
     return source.leafId
-      ? await writeBranchedSession({ parentSessionFile, source })
+      ? await writeBranchedSession({ parentTranscriptReference, source })
       : await writeForkHeaderOnly({
-          parentSessionFile,
-          sessionDir: source.sessionDir,
+          parentTranscriptReference,
+          agentId: source.agentId,
           cwd: source.cwd,
         });
   } catch {

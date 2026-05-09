@@ -2,21 +2,15 @@
 
 export { extractKeywords, isQueryStopWordToken } from "./host/query-expansion.js";
 export {
-  buildSessionEntry,
-  listSessionFilesForAgent,
-  loadDreamingNarrativeTranscriptPathSetForAgent,
-  loadSessionTranscriptClassificationForAgent,
-  normalizeSessionTranscriptPathForComparison,
-  sessionPathForFile,
-  type BuildSessionEntryOptions,
-  type SessionFileEntry,
-  type SessionTranscriptClassification,
-} from "./host/session-files.js";
-export {
-  isSessionArchiveArtifactName,
-  isUsageCountedSessionTranscriptFileName,
-  parseUsageCountedSessionIdFromFileName,
-} from "./host/openclaw-runtime-session.js";
+  buildSessionTranscriptEntry,
+  listSessionTranscriptsForAgent,
+  readSessionTranscriptDeltaStats,
+  sessionSourceKeyForTranscript,
+  type BuildSessionTranscriptEntryOptions,
+  type SessionTranscriptEntry,
+  type SessionTranscriptDeltaStats,
+  type SessionTranscriptScope,
+} from "./host/session-transcripts.js";
 export { parseQmdQueryJson, type QmdQueryResult } from "./host/qmd-query-parser.js";
 export {
   deriveQmdScopeChannel,

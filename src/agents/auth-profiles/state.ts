@@ -1,9 +1,19 @@
-import fs from "node:fs";
-import { loadJsonFile, saveJsonFile } from "../../infra/json-file.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
+import {
+  deleteOpenClawStateKvJson,
+  readOpenClawStateKvJson,
+  writeOpenClawStateKvJson,
+  type OpenClawStateJsonValue,
+} from "../../state/openclaw-state-kv.js";
 import { AUTH_STORE_VERSION } from "./constants.js";
 import { resolveAuthStatePath } from "./paths.js";
 import type { AuthProfileState, AuthProfileStateStore, ProfileUsageStats } from "./types.js";
+
+const AUTH_PROFILE_STATE_KV_SCOPE = "auth-profile-state";
+
+function authProfileStateKey(agentDir?: string): string {
+  return resolveAuthStatePath(agentDir);
+}
 
 function normalizeAuthProfileOrder(raw: unknown): AuthProfileState["order"] {
   if (!raw || typeof raw !== "object") {
@@ -66,8 +76,22 @@ export function mergeAuthProfileState(
   };
 }
 
+function authProfileStateToJsonValue(state: AuthProfileStateStore): OpenClawStateJsonValue {
+  return state as OpenClawStateJsonValue;
+}
+
+function writeAuthProfileStatePayload(key: string, payload: AuthProfileStateStore): void {
+  writeOpenClawStateKvJson(AUTH_PROFILE_STATE_KV_SCOPE, key, authProfileStateToJsonValue(payload));
+}
+
 export function loadPersistedAuthProfileState(agentDir?: string): AuthProfileState {
-  return coerceAuthProfileState(loadJsonFile(resolveAuthStatePath(agentDir)));
+  const key = authProfileStateKey(agentDir);
+  const sqliteState = readOpenClawStateKvJson(AUTH_PROFILE_STATE_KV_SCOPE, key);
+  if (sqliteState !== undefined) {
+    return coerceAuthProfileState(sqliteState);
+  }
+
+  return {};
 }
 
 function buildPersistedAuthProfileState(store: AuthProfileState): AuthProfileStateStore | null {
@@ -88,17 +112,10 @@ export function savePersistedAuthProfileState(
   agentDir?: string,
 ): AuthProfileStateStore | null {
   const payload = buildPersistedAuthProfileState(store);
-  const statePath = resolveAuthStatePath(agentDir);
   if (!payload) {
-    try {
-      fs.unlinkSync(statePath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        throw error;
-      }
-    }
+    deleteOpenClawStateKvJson(AUTH_PROFILE_STATE_KV_SCOPE, authProfileStateKey(agentDir));
     return null;
   }
-  saveJsonFile(statePath, payload);
+  writeAuthProfileStatePayload(authProfileStateKey(agentDir), payload);
   return payload;
 }

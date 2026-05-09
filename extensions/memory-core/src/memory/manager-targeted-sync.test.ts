@@ -1,20 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  clearMemorySyncedSessionFiles,
+  clearMemorySyncedSessionTranscripts,
   runMemoryTargetedSessionSync,
 } from "./manager-targeted-sync.js";
 
 describe("memory targeted session sync", () => {
   it("preserves unrelated dirty sessions after targeted cleanup", () => {
-    const secondSessionPath = "/tmp/targeted-dirty-second.jsonl";
-    const sessionsDirtyFiles = new Set(["/tmp/targeted-dirty-first.jsonl", secondSessionPath]);
+    const firstSessionKey = "main\0targeted-dirty-first";
+    const secondSessionKey = "main\0targeted-dirty-second";
+    const dirtySessionTranscripts = new Set([firstSessionKey, secondSessionKey]);
 
-    const sessionsDirty = clearMemorySyncedSessionFiles({
-      sessionsDirtyFiles,
-      targetSessionFiles: ["/tmp/targeted-dirty-first.jsonl"],
+    const sessionsDirty = clearMemorySyncedSessionTranscripts({
+      dirtySessionTranscripts,
+      targetSessionTranscriptKeys: [firstSessionKey],
     });
 
-    expect(sessionsDirtyFiles.has(secondSessionPath)).toBe(true);
+    expect(dirtySessionTranscripts.has(secondSessionKey)).toBe(true);
     expect(sessionsDirty).toBe(true);
   });
 
@@ -25,12 +26,12 @@ describe("memory targeted session sync", () => {
 
     await runMemoryTargetedSessionSync({
       hasSessionSource: true,
-      targetSessionFiles: new Set(["/tmp/targeted-fallback.jsonl"]),
+      targetSessionTranscriptKeys: new Set(["main\0targeted-fallback"]),
       reason: "post-compaction",
       progress: undefined,
       useUnsafeReindex: false,
-      sessionsDirtyFiles: new Set(),
-      syncSessionFiles: async () => {
+      dirtySessionTranscripts: new Set(),
+      syncSessionTranscripts: async () => {
         throw new Error("embedding backend failed");
       },
       shouldFallbackOnError: () => true,
@@ -54,12 +55,12 @@ describe("memory targeted session sync", () => {
 
     await runMemoryTargetedSessionSync({
       hasSessionSource: true,
-      targetSessionFiles: new Set(["/tmp/targeted-fallback.jsonl"]),
+      targetSessionTranscriptKeys: new Set(["main\0targeted-fallback"]),
       reason: "post-compaction",
       progress: undefined,
       useUnsafeReindex: true,
-      sessionsDirtyFiles: new Set(),
-      syncSessionFiles: async () => {
+      dirtySessionTranscripts: new Set(),
+      syncSessionTranscripts: async () => {
         throw new Error("embedding backend failed");
       },
       shouldFallbackOnError: () => true,

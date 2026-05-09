@@ -3,8 +3,8 @@ import fs from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { resolveStateDir } from "../config/paths.js";
+import { getSqliteSessionTranscriptStats } from "../config/sessions/transcript-store.sqlite.js";
 import { readLocalFileSafely } from "../infra/fs-safe.js";
-import { tryReadJson, writeJson } from "../infra/json-files.js";
 import { safeFileURLToPath } from "../infra/local-file-access.js";
 import {
   getImageMetadata,
@@ -14,7 +14,21 @@ import {
 } from "../media/image-ops.js";
 import { assertLocalMediaAllowed } from "../media/local-media-access.js";
 import { isPassThroughRemoteMediaSource } from "../media/media-source-url.js";
-import { MEDIA_MAX_BYTES, saveMediaBuffer, saveMediaSource } from "../media/store.js";
+import {
+  deleteMediaBuffer,
+  getMediaMaterializationDir,
+  MEDIA_MAX_BYTES,
+  saveMediaBuffer,
+  saveMediaSource,
+} from "../media/store.js";
+import { DEFAULT_AGENT_ID, resolveAgentIdFromSessionKey } from "../routing/session-key.js";
+import type { OpenClawStateDatabaseOptions } from "../state/openclaw-state-db.js";
+import {
+  deleteOpenClawStateKvJson,
+  listOpenClawStateKvJson,
+  readOpenClawStateKvJson,
+  writeOpenClawStateKvJson,
+} from "../state/openclaw-state-kv.js";
 import { resolveUserPath } from "../utils.js";
 import type { AuthRateLimiter } from "./auth-rate-limit.js";
 import type { ResolvedGatewayAuth } from "./auth.js";
@@ -33,6 +47,8 @@ const MANAGED_OUTGOING_ATTACHMENT_ID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DATA_URL_RE = /^data:/i;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+const MANAGED_OUTGOING_IMAGE_RECORD_SCOPE = "managed_outgoing_image_records";
+const MANAGED_OUTGOING_ORIGINALS_SUBDIR = "outgoing/originals";
 
 export const DEFAULT_MANAGED_IMAGE_ATTACHMENT_LIMITS = {
   maxBytes: 12 * 1024 * 1024,
@@ -52,7 +68,7 @@ type ManagedImageAttachmentLimitsConfig = Partial<
   Pick<ManagedImageAttachmentLimits, "maxBytes" | "maxWidth" | "maxHeight" | "maxPixels">
 >;
 
-type ManagedImageRecordVariant = {
+export type ManagedImageRecordVariant = {
   path: string;
   contentType: string;
   width: number | null;
@@ -61,9 +77,9 @@ type ManagedImageRecordVariant = {
   filename: string | null;
 };
 
-type ManagedImageRetentionClass = "transient" | "history";
+export type ManagedImageRetentionClass = "transient" | "history";
 
-type ManagedImageRecord = {
+export type ManagedImageRecord = {
   attachmentId: string;
   sessionKey: string;
   messageId: string | null;
@@ -90,9 +106,9 @@ type CleanupManagedOutgoingImageRecordsResult = {
 type SessionManagedOutgoingAttachmentIndex = Set<string>;
 
 type SessionManagedOutgoingAttachmentIndexCacheEntry = {
-  transcriptPath: string;
-  mtimeMs: number;
-  size: number;
+  sessionId: string;
+  updatedAt: number;
+  eventCount: number;
   index: SessionManagedOutgoingAttachmentIndex;
 };
 
@@ -261,16 +277,24 @@ async function resizeManagedImageBufferToLimits(params: {
   };
 }
 
-function resolveOutgoingRecordsDir(stateDir = resolveStateDir()) {
-  return path.join(stateDir, "media", "outgoing", "records");
+function managedImageRecordDbOptions(stateDir: string): OpenClawStateDatabaseOptions {
+  return { env: { ...process.env, OPENCLAW_STATE_DIR: stateDir } };
 }
 
-function resolveOutgoingOriginalsDir(stateDir = resolveStateDir()) {
-  return path.join(stateDir, "media", "outgoing", "originals");
-}
-
-function resolveOutgoingRecordPath(attachmentId: string, stateDir = resolveStateDir()) {
-  return path.join(resolveOutgoingRecordsDir(stateDir), `${attachmentId}.json`);
+function managedOutgoingOriginalIdFromPath(filePath: string): string | undefined {
+  const root = path.resolve(
+    getMediaMaterializationDir(),
+    ...MANAGED_OUTGOING_ORIGINALS_SUBDIR.split("/"),
+  );
+  const resolved = path.resolve(filePath);
+  const relative = path.relative(root, resolved);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+    return undefined;
+  }
+  if (relative.includes(path.sep)) {
+    return undefined;
+  }
+  return relative;
 }
 
 function buildOutgoingVariantUrl(sessionKey: string, attachmentId: string, variant: "full") {
@@ -355,9 +379,36 @@ async function getVariantStats(filePath: string) {
   };
 }
 
-async function writeManagedImageRecord(record: ManagedImageRecord, stateDir = resolveStateDir()) {
-  const recordPath = resolveOutgoingRecordPath(record.attachmentId, stateDir);
-  await writeJson(recordPath, record, { trailingNewline: true });
+async function deleteManagedImageOriginal(filePath: string): Promise<number> {
+  let deleted = 0;
+  const id = managedOutgoingOriginalIdFromPath(filePath);
+  if (id) {
+    try {
+      await deleteMediaBuffer(id, MANAGED_OUTGOING_ORIGINALS_SUBDIR);
+      deleted = 1;
+    } catch {
+      // Older records may point at a non-media-store file; fall back below.
+    }
+  }
+  try {
+    await fs.rm(filePath, { force: true });
+    deleted = 1;
+  } catch {
+    // Ignore cleanup races or already-missing files.
+  }
+  return deleted;
+}
+
+export async function writeManagedImageRecord(
+  record: ManagedImageRecord,
+  stateDir = resolveStateDir(),
+) {
+  writeOpenClawStateKvJson(
+    MANAGED_OUTGOING_IMAGE_RECORD_SCOPE,
+    record.attachmentId,
+    record,
+    managedImageRecordDbOptions(stateDir),
+  );
 }
 
 async function deleteManagedImageRecordArtifacts(
@@ -370,55 +421,25 @@ async function deleteManagedImageRecordArtifacts(
   }
   let deletedFileCount = 0;
   for (const filePath of files) {
-    try {
-      await fs.rm(filePath, { force: true });
-      deletedFileCount += 1;
-    } catch {
-      // Ignore cleanup races or already-missing files.
-    }
+    deletedFileCount += await deleteManagedImageOriginal(filePath);
   }
-  try {
-    await fs.rm(resolveOutgoingRecordPath(record.attachmentId, stateDir), { force: true });
-  } catch {
-    // Ignore cleanup races or already-missing records.
-  }
+  deleteOpenClawStateKvJson(
+    MANAGED_OUTGOING_IMAGE_RECORD_SCOPE,
+    record.attachmentId,
+    managedImageRecordDbOptions(stateDir),
+  );
   return deletedFileCount;
 }
 
-async function deleteOrphanManagedImageFiles(params: {
-  stateDir: string;
-  referencedPaths: ReadonlySet<string>;
-}) {
-  let deletedFileCount = 0;
-  for (const dir of [resolveOutgoingOriginalsDir(params.stateDir)]) {
-    let names: string[] = [];
-    try {
-      names = await fs.readdir(dir);
-    } catch {
-      continue;
-    }
-    for (const name of names) {
-      const filePath = path.join(dir, name);
-      if (params.referencedPaths.has(filePath)) {
-        continue;
-      }
-      try {
-        const stats = await fs.stat(filePath);
-        if (!stats.isFile()) {
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      try {
-        await fs.rm(filePath, { force: true });
-        deletedFileCount += 1;
-      } catch {
-        // Ignore cleanup races or already-missing files.
-      }
-    }
+async function listManagedImageRecords(stateDir: string): Promise<ManagedImageRecord[]> {
+  const recordsById = new Map<string, ManagedImageRecord>();
+  for (const entry of listOpenClawStateKvJson<ManagedImageRecord>(
+    MANAGED_OUTGOING_IMAGE_RECORD_SCOPE,
+    managedImageRecordDbOptions(stateDir),
+  )) {
+    recordsById.set(entry.key, entry.value);
   }
-  return deletedFileCount;
+  return [...recordsById.values()];
 }
 
 export async function cleanupManagedOutgoingImageRecords(params?: {
@@ -433,41 +454,17 @@ export async function cleanupManagedOutgoingImageRecords(params?: {
   const transientMaxAgeMs = params?.transientMaxAgeMs ?? DEFAULT_TRANSIENT_OUTGOING_IMAGE_TTL_MS;
   const sessionKeyFilter = params?.sessionKey ?? null;
   const forceDeleteSessionRecords = params?.forceDeleteSessionRecords === true;
-  const recordsDir = resolveOutgoingRecordsDir(stateDir);
-  let names: string[] = [];
-  try {
-    names = await fs.readdir(recordsDir);
-  } catch {
-    names = [];
-  }
+  const listedRecords = await listManagedImageRecords(stateDir);
 
   let deletedRecordCount = 0;
   let deletedFileCount = 0;
   let retainedCount = 0;
-  const retainedReferencedPaths = new Set<string>();
   const transcriptAttachmentIndexCache = new Map<
     string,
     SessionManagedOutgoingAttachmentIndex | null
   >();
-  for (const name of names) {
-    if (!name.endsWith(".json")) {
-      continue;
-    }
-    const recordPath = path.join(recordsDir, name);
-    const record = await tryReadJson<ManagedImageRecord>(recordPath);
-    if (!record) {
-      try {
-        await fs.rm(recordPath, { force: true });
-      } catch {
-        // Ignore cleanup races or already-missing records.
-      }
-      deletedRecordCount += 1;
-      continue;
-    }
+  for (const record of listedRecords) {
     if (sessionKeyFilter && record.sessionKey !== sessionKeyFilter) {
-      if (record.original?.path) {
-        retainedReferencedPaths.add(record.original.path);
-      }
       retainedCount += 1;
       continue;
     }
@@ -482,6 +479,7 @@ export async function cleanupManagedOutgoingImageRecords(params?: {
       shouldDelete = !(await recordMatchesTranscriptMessage(
         record,
         transcriptAttachmentIndexCache,
+        stateDir,
       ));
     } else {
       const createdAtMs = Date.parse(record.createdAt);
@@ -492,17 +490,9 @@ export async function cleanupManagedOutgoingImageRecords(params?: {
       deletedRecordCount += 1;
       deletedFileCount += await deleteManagedImageRecordArtifacts(record, stateDir);
     } else {
-      if (record.original?.path) {
-        retainedReferencedPaths.add(record.original.path);
-      }
       retainedCount += 1;
     }
   }
-
-  deletedFileCount += await deleteOrphanManagedImageFiles({
-    stateDir,
-    referencedPaths: retainedReferencedPaths,
-  });
 
   return { deletedRecordCount, deletedFileCount, retainedCount };
 }
@@ -511,12 +501,15 @@ async function readManagedImageRecord(
   attachmentId: string,
   stateDir = resolveStateDir(),
 ): Promise<ManagedImageRecord | null> {
-  try {
-    const raw = await fs.readFile(resolveOutgoingRecordPath(attachmentId, stateDir), "utf-8");
-    return JSON.parse(raw) as ManagedImageRecord;
-  } catch {
-    return null;
+  const sqliteRecord = readOpenClawStateKvJson(
+    MANAGED_OUTGOING_IMAGE_RECORD_SCOPE,
+    attachmentId,
+    managedImageRecordDbOptions(stateDir),
+  ) as ManagedImageRecord | undefined;
+  if (sqliteRecord) {
+    return sqliteRecord;
   }
+  return null;
 }
 
 function buildManagedImageBlock(record: ManagedImageRecord): ManagedImageBlock {
@@ -612,16 +605,16 @@ function collectManagedOutgoingAttachmentRefs(
 
 function getCachedSessionManagedOutgoingAttachmentIndex(
   sessionKey: string,
-  stat: { transcriptPath: string; mtimeMs: number; size: number },
+  stat: { sessionId: string; updatedAt: number; eventCount: number },
 ) {
   const cached = sessionManagedOutgoingAttachmentIndexCache.get(sessionKey);
   if (!cached) {
     return null;
   }
   if (
-    cached.transcriptPath !== stat.transcriptPath ||
-    cached.mtimeMs !== stat.mtimeMs ||
-    cached.size !== stat.size
+    cached.sessionId !== stat.sessionId ||
+    cached.updatedAt !== stat.updatedAt ||
+    cached.eventCount !== stat.eventCount
   ) {
     sessionManagedOutgoingAttachmentIndexCache.delete(sessionKey);
     return null;
@@ -633,13 +626,13 @@ function getCachedSessionManagedOutgoingAttachmentIndex(
 
 function setCachedSessionManagedOutgoingAttachmentIndex(
   sessionKey: string,
-  stat: { transcriptPath: string; mtimeMs: number; size: number },
+  stat: { sessionId: string; updatedAt: number; eventCount: number },
   index: SessionManagedOutgoingAttachmentIndex,
 ) {
   sessionManagedOutgoingAttachmentIndexCache.set(sessionKey, {
-    transcriptPath: stat.transcriptPath,
-    mtimeMs: stat.mtimeMs,
-    size: stat.size,
+    sessionId: stat.sessionId,
+    updatedAt: stat.updatedAt,
+    eventCount: stat.eventCount,
     index,
   });
   while (
@@ -657,44 +650,41 @@ function setCachedSessionManagedOutgoingAttachmentIndex(
 async function getSessionManagedOutgoingAttachmentIndex(
   sessionKey: string,
   cache?: Map<string, SessionManagedOutgoingAttachmentIndex | null>,
+  stateDir?: string,
 ) {
   if (cache?.has(sessionKey)) {
     return cache.get(sessionKey) ?? null;
   }
-  const { storePath, entry } = loadSessionEntry(sessionKey);
+  const { entry } = loadSessionEntry(sessionKey);
   const sessionId = entry?.sessionId;
   if (!sessionId) {
     cache?.set(sessionKey, null);
     return null;
   }
 
-  let transcriptStat: { transcriptPath: string; mtimeMs: number; size: number } | null = null;
-  const transcriptPath = typeof entry?.sessionFile === "string" ? entry.sessionFile.trim() : "";
-  if (transcriptPath) {
-    try {
-      const stat = await fs.stat(transcriptPath);
-      transcriptStat = {
-        transcriptPath,
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-      };
-      const cachedIndex = getCachedSessionManagedOutgoingAttachmentIndex(
-        sessionKey,
-        transcriptStat,
-      );
-      if (cachedIndex) {
-        cache?.set(sessionKey, cachedIndex);
-        return cachedIndex;
-      }
-    } catch {
-      sessionManagedOutgoingAttachmentIndexCache.delete(sessionKey);
+  const agentId = resolveAgentIdFromSessionKey(sessionKey) ?? DEFAULT_AGENT_ID;
+  const transcriptStat = getSqliteSessionTranscriptStats({
+    agentId,
+    sessionId,
+    ...(stateDir ? { env: { ...process.env, OPENCLAW_STATE_DIR: stateDir } } : {}),
+  });
+  if (transcriptStat) {
+    const cachedIndex = getCachedSessionManagedOutgoingAttachmentIndex(sessionKey, transcriptStat);
+    if (cachedIndex) {
+      cache?.set(sessionKey, cachedIndex);
+      return cachedIndex;
     }
+  } else {
+    sessionManagedOutgoingAttachmentIndexCache.delete(sessionKey);
   }
 
-  const messages = await readSessionMessagesAsync(sessionId, storePath, entry.sessionFile, {
-    mode: "full",
-    reason: "managed outgoing attachment index",
-  });
+  const messages = await readSessionMessagesAsync(
+    { agentId, sessionId },
+    {
+      mode: "full",
+      reason: "managed outgoing attachment index",
+    },
+  );
   const index: SessionManagedOutgoingAttachmentIndex = new Set();
   for (const message of messages) {
     const meta = (message as { __openclaw?: { id?: string } } | null)?.__openclaw;
@@ -722,11 +712,12 @@ async function getSessionManagedOutgoingAttachmentIndex(
 async function recordMatchesTranscriptMessage(
   record: ManagedImageRecord,
   cache?: Map<string, SessionManagedOutgoingAttachmentIndex | null>,
+  stateDir?: string,
 ) {
   if (!record.messageId) {
     return false;
   }
-  const index = await getSessionManagedOutgoingAttachmentIndex(record.sessionKey, cache);
+  const index = await getSessionManagedOutgoingAttachmentIndex(record.sessionKey, cache, stateDir);
   return (
     index?.has(buildManagedOutgoingAttachmentRefKey(record.messageId, record.attachmentId)) ?? false
   );
@@ -827,7 +818,7 @@ export async function createManagedOutgoingImageBlocks(params: {
       savedOriginalPath = savedOriginal.path;
       let savedOriginalContentType = savedOriginal.contentType;
       if (!savedOriginalContentType?.startsWith("image/")) {
-        await fs.rm(savedOriginal.path, { force: true }).catch(() => {});
+        await deleteManagedImageOriginal(savedOriginal.path);
         savedOriginalPath = null;
         continue;
       }
@@ -877,7 +868,7 @@ export async function createManagedOutgoingImageBlocks(params: {
           limits.maxBytes,
           toRecordFilename(savedOriginal.path) ?? `generated-image-${index + 1}`,
         );
-        await fs.rm(savedOriginal.path, { force: true }).catch(() => {});
+        await deleteManagedImageOriginal(savedOriginal.path);
         savedOriginal = replacement;
         savedOriginalContentType = replacement.contentType ?? resized.contentType;
         savedOriginalPath = savedOriginal.path;
@@ -922,7 +913,7 @@ export async function createManagedOutgoingImageBlocks(params: {
       }
     } catch (error) {
       if (savedOriginalPath) {
-        await fs.rm(savedOriginalPath, { force: true }).catch(() => {});
+        await deleteManagedImageOriginal(savedOriginalPath);
       }
       const sanitizedError = getSanitizedManagedImageAttachmentError(error, alt);
       if (params.continueOnPrepareError) {
@@ -1030,7 +1021,7 @@ export async function handleManagedOutgoingImageHttpRequest(
     });
     return true;
   }
-  if (!(await recordMatchesTranscriptMessage(record))) {
+  if (!(await recordMatchesTranscriptMessage(record, undefined, opts.stateDir))) {
     sendStatus(res, 404, "not found");
     return true;
   }

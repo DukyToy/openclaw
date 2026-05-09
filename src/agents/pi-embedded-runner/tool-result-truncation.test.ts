@@ -1,12 +1,15 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { AgentMessage } from "@mariozechner/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage, UserMessage } from "@mariozechner/pi-ai";
-import { SessionManager } from "@mariozechner/pi-coding-agent";
+import type { AgentMessage } from "openclaw/plugin-sdk/agent-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { onSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
+import { closeOpenClawAgentDatabasesForTest } from "../../state/openclaw-agent-db.js";
+import { closeOpenClawStateDatabaseForTest } from "../../state/openclaw-state-db.js";
+import type { AssistantMessage, ToolResultMessage, UserMessage } from "../pi-ai-contract.js";
 import { makeAgentAssistantMessage } from "../test-helpers/agent-message-fixtures.js";
+import { SessionManager } from "../transcript/session-transcript-contract.js";
+import { readTranscriptStateForSession } from "../transcript/transcript-state.js";
 
 let truncateToolResultText: typeof import("./tool-result-truncation.js").truncateToolResultText;
 let truncateToolResultMessage: typeof import("./tool-result-truncation.js").truncateToolResultMessage;
@@ -50,6 +53,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  closeOpenClawAgentDatabasesForTest();
+  closeOpenClawStateDatabaseForTest();
+  vi.unstubAllEnvs();
   if (tmpDir) {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     tmpDir = undefined;
@@ -94,7 +100,22 @@ function getFirstToolResultText(message: AgentMessage | ToolResultMessage): stri
 
 async function createTmpDir(): Promise<string> {
   tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "tool-result-truncation-test-"));
+  vi.stubEnv("OPENCLAW_STATE_DIR", tmpDir);
   return tmpDir;
+}
+
+type TranscriptScope = { agentId: string; sessionId: string };
+
+function transcriptScopeForSessionManager(sessionManager: SessionManager): TranscriptScope {
+  const sessionId = sessionManager.getHeader()?.id;
+  if (!sessionId) {
+    throw new Error("missing test session id");
+  }
+  return { agentId: "main", sessionId };
+}
+
+async function loadBranch(scope: TranscriptScope) {
+  return (await readTranscriptStateForSession(scope)).getBranch();
 }
 
 describe("truncateToolResultText", () => {
@@ -421,18 +442,18 @@ describe("truncateOversizedToolResultsInMessages", () => {
 });
 
 describe("truncateOversizedToolResultsInSession", () => {
-  it("readably truncates aggregate medium tool results in a session file", async () => {
+  it("readably truncates aggregate medium tool results in a SQLite transcript", async () => {
     const dir = await createTmpDir();
-    const sm = SessionManager.create(dir, dir);
+    const sm = SessionManager.create(dir);
     sm.appendMessage(makeUserMessage("hello"));
     sm.appendMessage(makeAssistantMessage("calling tools"));
     const medium = "alpha beta gamma delta epsilon ".repeat(600);
     sm.appendMessage(makeToolResult(medium, "call_1"));
     sm.appendMessage(makeToolResult(medium, "call_2"));
     sm.appendMessage(makeToolResult(medium, "call_3"));
-    const sessionFile = sm.getSessionFile()!;
+    const scope = transcriptScopeForSessionManager(sm);
 
-    const beforeBranch = SessionManager.open(sessionFile).getBranch();
+    const beforeBranch = await loadBranch(scope);
     const beforeLengths = beforeBranch
       .filter((entry) => entry.type === "message")
       .map((entry) =>
@@ -442,13 +463,13 @@ describe("truncateOversizedToolResultsInSession", () => {
       )
       .filter((length) => length > 0);
 
-    const openSpy = vi.spyOn(SessionManager, "open").mockImplementation(() => {
-      throw new Error("SessionManager.open should not be used for persisted truncation");
+    const openSpy = vi.spyOn(SessionManager, "openForSession").mockImplementation(() => {
+      throw new Error("SessionManager.openForSession should not be used for persisted truncation");
     });
     const listener = vi.fn();
     const cleanup = onSessionTranscriptUpdate(listener);
     const result = await truncateOversizedToolResultsInSession({
-      sessionFile,
+      ...scope,
       sessionKey: "agent:main:test",
       contextWindowTokens: 100,
     });
@@ -457,9 +478,12 @@ describe("truncateOversizedToolResultsInSession", () => {
 
     expect(result.truncated).toBe(true);
     expect(result.truncatedCount).toBeGreaterThan(0);
-    expect(listener).toHaveBeenCalledWith({ sessionFile, sessionKey: "agent:main:test" });
+    expect(listener).toHaveBeenCalledWith({
+      ...scope,
+      sessionKey: "agent:main:test",
+    });
 
-    const afterBranch = SessionManager.open(sessionFile).getBranch();
+    const afterBranch = await loadBranch(scope);
     const afterToolResults = afterBranch.filter(
       (entry) => entry.type === "message" && entry.message.role === "toolResult",
     );
@@ -488,16 +512,16 @@ describe("truncateOversizedToolResultsInSession", () => {
 
   it("prefers truncating newer aggregate tool-result entries before older larger ones", async () => {
     const dir = await createTmpDir();
-    const sm = SessionManager.create(dir, dir);
+    const sm = SessionManager.create(dir);
     sm.appendMessage(makeUserMessage("hello"));
     sm.appendMessage(makeAssistantMessage("calling tools"));
     const olderLarge = "older-large ".repeat(1_000);
     const newerEnough = "newer-enough ".repeat(500);
     sm.appendMessage(makeToolResult(olderLarge, "call_1"));
     sm.appendMessage(makeToolResult(newerEnough, "call_2"));
-    const sessionFile = sm.getSessionFile()!;
+    const scope = transcriptScopeForSessionManager(sm);
 
-    const beforeBranch = SessionManager.open(sessionFile).getBranch();
+    const beforeBranch = await loadBranch(scope);
     const beforeToolResults = beforeBranch.filter(
       (entry) => entry.type === "message" && entry.message.role === "toolResult",
     );
@@ -506,14 +530,14 @@ describe("truncateOversizedToolResultsInSession", () => {
     );
 
     const result = await truncateOversizedToolResultsInSession({
-      sessionFile,
+      ...scope,
       contextWindowTokens: 128_000,
     });
 
     expect(result.truncated).toBe(true);
     expect(result.truncatedCount).toBe(1);
 
-    const afterBranch = SessionManager.open(sessionFile).getBranch();
+    const afterBranch = await loadBranch(scope);
     const afterToolResults = afterBranch.filter(
       (entry) => entry.type === "message" && entry.message.role === "toolResult",
     );
@@ -528,19 +552,19 @@ describe("truncateOversizedToolResultsInSession", () => {
 
   it("allows persisted-session recovery truncation to shrink below the old 2k floor", async () => {
     const dir = await createTmpDir();
-    const sm = SessionManager.create(dir, dir);
+    const sm = SessionManager.create(dir);
     sm.appendMessage(makeUserMessage("hello"));
     sm.appendMessage(makeAssistantMessage("calling tools"));
     sm.appendMessage(makeToolResult("x".repeat(500_000), "call_1"));
-    const sessionFile = sm.getSessionFile()!;
+    const scope = transcriptScopeForSessionManager(sm);
 
     const result = await truncateOversizedToolResultsInSession({
-      sessionFile,
+      ...scope,
       contextWindowTokens: 100,
     });
 
     expect(result.truncated).toBe(true);
-    const afterBranch = SessionManager.open(sessionFile).getBranch();
+    const afterBranch = await loadBranch(scope);
     const toolResult = afterBranch.find(
       (entry) => entry.type === "message" && entry.message.role === "toolResult",
     );
@@ -554,24 +578,24 @@ describe("truncateOversizedToolResultsInSession", () => {
   });
   it("combines oversized and aggregate recovery truncation in the same session rewrite", async () => {
     const dir = await createTmpDir();
-    const sm = SessionManager.create(dir, dir);
+    const sm = SessionManager.create(dir);
     sm.appendMessage(makeUserMessage("hello"));
     sm.appendMessage(makeAssistantMessage("calling tools"));
     sm.appendMessage(makeToolResult("x".repeat(500_000), "call_1"));
     const medium = "alpha beta gamma delta epsilon ".repeat(800);
     sm.appendMessage(makeToolResult(medium, "call_2"));
     sm.appendMessage(makeToolResult(medium, "call_3"));
-    const sessionFile = sm.getSessionFile()!;
+    const scope = transcriptScopeForSessionManager(sm);
 
     const result = await truncateOversizedToolResultsInSession({
-      sessionFile,
+      ...scope,
       contextWindowTokens: 100,
     });
 
     expect(result.truncated).toBe(true);
     expect(result.truncatedCount).toBe(3);
 
-    const afterBranch = SessionManager.open(sessionFile).getBranch();
+    const afterBranch = await loadBranch(scope);
     const toolResults = afterBranch.filter(
       (entry) => entry.type === "message" && entry.message.role === "toolResult",
     );
@@ -586,23 +610,23 @@ describe("truncateOversizedToolResultsInSession", () => {
 
   it("lets aggregate recovery honor a tiny explicit cap during persisted rewrite", async () => {
     const dir = await createTmpDir();
-    const sm = SessionManager.create(dir, dir);
+    const sm = SessionManager.create(dir);
     sm.appendMessage(makeUserMessage("hello"));
     sm.appendMessage(makeAssistantMessage("calling tools"));
     const medium = "alpha beta gamma delta epsilon ".repeat(800);
     sm.appendMessage(makeToolResult(medium, "call_1"));
     sm.appendMessage(makeToolResult(medium, "call_2"));
     sm.appendMessage(makeToolResult(medium, "call_3"));
-    const sessionFile = sm.getSessionFile()!;
+    const scope = transcriptScopeForSessionManager(sm);
 
     const result = await truncateOversizedToolResultsInSession({
-      sessionFile,
+      ...scope,
       contextWindowTokens: 128_000,
       maxCharsOverride: 120,
     });
 
     expect(result.truncated).toBe(true);
-    const afterBranch = SessionManager.open(sessionFile).getBranch();
+    const afterBranch = await loadBranch(scope);
     const toolResults = afterBranch.filter(
       (entry) => entry.type === "message" && entry.message.role === "toolResult",
     );

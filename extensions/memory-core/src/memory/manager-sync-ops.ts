@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import fsSync from "node:fs";
-import fs from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import chokidar, { FSWatcher } from "chokidar";
@@ -10,27 +9,28 @@ import {
   createSubsystemLogger,
   onSessionTranscriptUpdate,
   resolveAgentDir,
-  resolveSessionTranscriptsDirForAgent,
   resolveUserPath,
   type OpenClawConfig,
   type ResolvedMemorySearchConfig,
 } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import {
-  buildSessionEntry,
-  isSessionArchiveArtifactName,
-  isUsageCountedSessionTranscriptFileName,
-  listSessionFilesForAgent,
-  sessionPathForFile,
+  buildSessionTranscriptEntry,
+  listSessionTranscriptsForAgent,
+  readSessionTranscriptDeltaStats,
+  sessionSourceKeyForTranscript,
+  type SessionTranscriptEntry,
+  type SessionTranscriptScope,
 } from "openclaw/plugin-sdk/memory-core-host-engine-qmd";
 import {
   buildFileEntry,
   ensureMemoryIndexSchema,
-  isFileMissingError,
   listMemoryFiles,
   loadSqliteVecExtension,
   normalizeExtraMemoryPaths,
   runWithConcurrency,
+  type MemoryFileEntry,
   type MemorySource,
+  type MemorySessionTranscriptScope,
   type MemorySyncProgressUpdate,
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
 import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/text-runtime";
@@ -67,21 +67,25 @@ type MemorySyncProgressState = {
   report: (update: MemorySyncProgressUpdate) => void;
 };
 
-type MemoryIndexEntry = {
-  path: string;
-  absPath: string;
-  mtimeMs: number;
-  size: number;
-  hash: string;
-  content?: string;
-};
+type MemoryIndexEntry = MemoryFileEntry | SessionTranscriptEntry;
+
+function sessionTranscriptScopeKey(scope: Pick<SessionTranscriptScope, "agentId" | "sessionId">) {
+  return `${scope.agentId}\0${scope.sessionId}`;
+}
+
+function sessionTranscriptScopeFromKey(key: string): SessionTranscriptScope | null {
+  const [agentId, sessionId, ...rest] = key.split("\0");
+  if (!agentId || !sessionId || rest.length > 0) {
+    return null;
+  }
+  return { agentId, sessionId };
+}
 
 const META_KEY = "memory_index_meta_v1";
 const VECTOR_TABLE = "chunks_vec";
 const FTS_TABLE = "chunks_fts";
 const EMBEDDING_CACHE_TABLE = "embedding_cache";
 const SESSION_DIRTY_DEBOUNCE_MS = 5000;
-const SESSION_DELTA_READ_CHUNK_BYTES = 64 * 1024;
 const VECTOR_LOAD_TIMEOUT_MS = 30_000;
 const IGNORED_MEMORY_WATCH_DIR_NAMES = new Set([
   ".git",
@@ -180,11 +184,11 @@ export abstract class MemoryManagerSyncOps {
   protected closed = false;
   protected dirty = false;
   protected sessionsDirty = false;
-  protected sessionsDirtyFiles = new Set<string>();
-  protected sessionPendingFiles = new Set<string>();
+  protected dirtySessionTranscripts = new Set<string>();
+  protected pendingSessionTranscripts = new Set<string>();
   protected sessionDeltas = new Map<
     string,
-    { lastSize: number; pendingBytes: number; pendingMessages: number }
+    { lastSize: number; lastMessages: number; pendingBytes: number; pendingMessages: number }
   >();
   protected vectorDegradedWriteWarningShown = false;
   private lastMetaSerialized: string | null = null;
@@ -196,7 +200,7 @@ export abstract class MemoryManagerSyncOps {
     reason?: string;
     force?: boolean;
     forceSessions?: boolean;
-    sessionFile?: string;
+    sessionTranscript?: string;
     progress?: (update: MemorySyncProgressUpdate) => void;
   }): Promise<void>;
   protected abstract withTimeout<T>(
@@ -466,16 +470,24 @@ export abstract class MemoryManagerSyncOps {
       if (this.closed) {
         return;
       }
-      const sessionFile = update.sessionFile;
-      if (!this.isSessionFileForAgent(sessionFile)) {
+      const updateAgentId = update.agentId?.trim();
+      if (updateAgentId && updateAgentId !== this.agentId) {
         return;
       }
-      this.scheduleSessionDirty(sessionFile);
+      const sessionId = update.sessionId?.trim();
+      if (!sessionId) {
+        return;
+      }
+      const sessionTranscript = sessionTranscriptScopeKey({
+        agentId: updateAgentId || this.agentId,
+        sessionId,
+      });
+      this.scheduleSessionDirty(sessionTranscript);
     });
   }
 
-  private scheduleSessionDirty(sessionFile: string) {
-    this.sessionPendingFiles.add(sessionFile);
+  private scheduleSessionDirty(sessionTranscript: string) {
+    this.pendingSessionTranscripts.add(sessionTranscript);
     if (this.sessionWatchTimer) {
       return;
     }
@@ -488,32 +500,14 @@ export abstract class MemoryManagerSyncOps {
   }
 
   private async processSessionDeltaBatch(): Promise<void> {
-    if (this.sessionPendingFiles.size === 0) {
+    if (this.pendingSessionTranscripts.size === 0) {
       return;
     }
-    const pending = Array.from(this.sessionPendingFiles);
-    this.sessionPendingFiles.clear();
+    const pending = Array.from(this.pendingSessionTranscripts);
+    this.pendingSessionTranscripts.clear();
     let shouldSync = false;
-    for (const sessionFile of pending) {
-      // Usage-counted session archives (`.jsonl.reset.<iso>` and
-      // `.jsonl.deleted.<iso>`) are one-shot mutation events: the file is
-      // written once by the archive rotation and then never touched again.
-      // They carry no incremental `append` semantics, so the delta-bytes /
-      // delta-messages thresholds (designed for live transcripts accumulating
-      // appended messages) cannot gate them correctly — a short archive
-      // below the threshold would simply never reindex. Mark them dirty
-      // directly and skip the delta accounting.
-      const baseName = path.basename(sessionFile);
-      if (
-        isSessionArchiveArtifactName(baseName) &&
-        isUsageCountedSessionTranscriptFileName(baseName)
-      ) {
-        this.sessionsDirtyFiles.add(sessionFile);
-        this.sessionsDirty = true;
-        shouldSync = true;
-        continue;
-      }
-      const delta = await this.updateSessionDelta(sessionFile);
+    for (const sessionTranscript of pending) {
+      const delta = await this.updateSessionDelta(sessionTranscript);
       if (!delta) {
         continue;
       }
@@ -528,7 +522,7 @@ export abstract class MemoryManagerSyncOps {
       if (!bytesHit && !messagesHit) {
         continue;
       }
-      this.sessionsDirtyFiles.add(sessionFile);
+      this.dirtySessionTranscripts.add(sessionTranscript);
       this.sessionsDirty = true;
       delta.pendingBytes =
         bytesThreshold > 0 ? Math.max(0, delta.pendingBytes - bytesThreshold) : 0;
@@ -543,7 +537,7 @@ export abstract class MemoryManagerSyncOps {
     }
   }
 
-  private async updateSessionDelta(sessionFile: string): Promise<{
+  private async updateSessionDelta(sessionTranscript: string): Promise<{
     deltaBytes: number;
     deltaMessages: number;
     pendingBytes: number;
@@ -553,20 +547,24 @@ export abstract class MemoryManagerSyncOps {
     if (!thresholds) {
       return null;
     }
-    let stat: { size: number };
-    try {
-      stat = await fs.stat(sessionFile);
-    } catch {
+    const scope = sessionTranscriptScopeFromKey(sessionTranscript);
+    if (!scope) {
       return null;
     }
-    const size = stat.size;
-    let state = this.sessionDeltas.get(sessionFile);
+    const stats = readSessionTranscriptDeltaStats(scope);
+    if (!stats) {
+      return null;
+    }
+    const size = stats.size;
+    const messageCount = stats.messageCount;
+    let state = this.sessionDeltas.get(sessionTranscript);
     if (!state) {
-      state = { lastSize: 0, pendingBytes: 0, pendingMessages: 0 };
-      this.sessionDeltas.set(sessionFile, state);
+      state = { lastSize: 0, lastMessages: 0, pendingBytes: 0, pendingMessages: 0 };
+      this.sessionDeltas.set(sessionTranscript, state);
     }
     const deltaBytes = Math.max(0, size - state.lastSize);
-    if (deltaBytes === 0 && size === state.lastSize) {
+    const deltaMessages = Math.max(0, messageCount - state.lastMessages);
+    if (deltaBytes === 0 && deltaMessages === 0) {
       return {
         deltaBytes: thresholds.deltaBytes,
         deltaMessages: thresholds.deltaMessages,
@@ -574,26 +572,16 @@ export abstract class MemoryManagerSyncOps {
         pendingMessages: state.pendingMessages,
       };
     }
-    if (size < state.lastSize) {
-      state.lastSize = size;
+    if (size < state.lastSize || messageCount < state.lastMessages) {
       state.pendingBytes += size;
-      const shouldCountMessages =
-        thresholds.deltaMessages > 0 &&
-        (thresholds.deltaBytes <= 0 || state.pendingBytes < thresholds.deltaBytes);
-      if (shouldCountMessages) {
-        state.pendingMessages += await this.countNewlines(sessionFile, 0, size);
-      }
+      state.pendingMessages += messageCount;
     } else {
       state.pendingBytes += deltaBytes;
-      const shouldCountMessages =
-        thresholds.deltaMessages > 0 &&
-        (thresholds.deltaBytes <= 0 || state.pendingBytes < thresholds.deltaBytes);
-      if (shouldCountMessages) {
-        state.pendingMessages += await this.countNewlines(sessionFile, state.lastSize, size);
-      }
-      state.lastSize = size;
+      state.pendingMessages += deltaMessages;
     }
-    this.sessionDeltas.set(sessionFile, state);
+    state.lastSize = size;
+    state.lastMessages = messageCount;
+    this.sessionDeltas.set(sessionTranscript, state);
     return {
       deltaBytes: thresholds.deltaBytes,
       deltaMessages: thresholds.deltaMessages,
@@ -602,75 +590,29 @@ export abstract class MemoryManagerSyncOps {
     };
   }
 
-  private async countNewlines(absPath: string, start: number, end: number): Promise<number> {
-    if (end <= start) {
-      return 0;
-    }
-    let handle;
-    try {
-      handle = await fs.open(absPath, "r");
-    } catch (err) {
-      if (isFileMissingError(err)) {
-        return 0;
-      }
-      throw err;
-    }
-    try {
-      let offset = start;
-      let count = 0;
-      const buffer = Buffer.alloc(SESSION_DELTA_READ_CHUNK_BYTES);
-      while (offset < end) {
-        const toRead = Math.min(buffer.length, end - offset);
-        const { bytesRead } = await handle.read(buffer, 0, toRead, offset);
-        if (bytesRead <= 0) {
-          break;
-        }
-        for (let i = 0; i < bytesRead; i += 1) {
-          if (buffer[i] === 10) {
-            count += 1;
-          }
-        }
-        offset += bytesRead;
-      }
-      return count;
-    } finally {
-      await handle.close();
-    }
-  }
-
-  private resetSessionDelta(absPath: string, size: number): void {
+  private resetSessionDelta(absPath: string, size: number, messageCount: number): void {
     const state = this.sessionDeltas.get(absPath);
     if (!state) {
       return;
     }
     state.lastSize = size;
+    state.lastMessages = messageCount;
     state.pendingBytes = 0;
     state.pendingMessages = 0;
   }
 
-  private isSessionFileForAgent(sessionFile: string): boolean {
-    if (!sessionFile) {
-      return false;
-    }
-    const sessionsDir = resolveSessionTranscriptsDirForAgent(this.agentId);
-    const resolvedFile = path.resolve(sessionFile);
-    const resolvedDir = path.resolve(sessionsDir);
-    return resolvedFile.startsWith(`${resolvedDir}${path.sep}`);
-  }
-
-  private normalizeTargetSessionFiles(sessionFiles?: string[]): Set<string> | null {
-    if (!sessionFiles || sessionFiles.length === 0) {
+  private normalizeTargetSessionTranscripts(params?: {
+    sessionTranscriptScopes?: MemorySessionTranscriptScope[];
+  }): Set<string> | null {
+    if (!params?.sessionTranscriptScopes || params.sessionTranscriptScopes.length === 0) {
       return null;
     }
     const normalized = new Set<string>();
-    for (const sessionFile of sessionFiles) {
-      const trimmed = sessionFile.trim();
-      if (!trimmed) {
-        continue;
-      }
-      const resolved = path.resolve(trimmed);
-      if (this.isSessionFileForAgent(resolved)) {
-        normalized.add(resolved);
+    for (const scope of params?.sessionTranscriptScopes ?? []) {
+      const agentId = scope.agentId.trim();
+      const sessionId = scope.sessionId.trim();
+      if (agentId === this.agentId && sessionId) {
+        normalized.add(sessionTranscriptScopeKey({ agentId, sessionId }));
       }
     }
     return normalized.size > 0 ? normalized : null;
@@ -701,13 +643,17 @@ export abstract class MemoryManagerSyncOps {
   }
 
   private shouldSyncSessions(
-    params?: { reason?: string; force?: boolean; sessionFiles?: string[] },
+    params?: {
+      reason?: string;
+      force?: boolean;
+      sessionTranscriptScopes?: MemorySessionTranscriptScope[];
+    },
     needsFullReindex = false,
   ) {
     return shouldSyncSessionsForReindex({
       hasSessionSource: this.sources.has("sessions"),
       sessionsDirty: this.sessionsDirty,
-      dirtySessionFileCount: this.sessionsDirtyFiles.size,
+      dirtySessionTranscriptCount: this.dirtySessionTranscripts.size,
       sync: params,
       needsFullReindex,
     });
@@ -747,7 +693,7 @@ export abstract class MemoryManagerSyncOps {
         ),
         this.getIndexConcurrency(),
       )
-    ).filter((entry): entry is MemoryIndexEntry => entry !== null);
+    ).filter((entry): entry is MemoryFileEntry => entry !== null);
     log.debug("memory sync: indexing memory files", {
       files: fileEntries.length,
       needsFullReindex: params.needsFullReindex,
@@ -811,9 +757,9 @@ export abstract class MemoryManagerSyncOps {
     }
   }
 
-  private async syncSessionFiles(params: {
+  private async syncSessionTranscripts(params: {
     needsFullReindex: boolean;
-    targetSessionFiles?: string[];
+    targetSessionTranscriptKeys?: string[];
     progress?: MemorySyncProgressState;
   }) {
     const deleteFileByPathAndSource = this.db.prepare(
@@ -833,31 +779,34 @@ export abstract class MemoryManagerSyncOps {
         ? this.db.prepare(`DELETE FROM ${FTS_TABLE} WHERE path = ? AND source = ? AND model = ?`)
         : null;
 
-    const targetSessionFiles = params.needsFullReindex
-      ? null
-      : this.normalizeTargetSessionFiles(params.targetSessionFiles);
-    const files = targetSessionFiles
-      ? Array.from(targetSessionFiles)
-      : await listSessionFilesForAgent(this.agentId);
+    const targetSessionTranscriptKeys =
+      params.needsFullReindex || !params.targetSessionTranscriptKeys
+        ? null
+        : new Set(params.targetSessionTranscriptKeys);
+    const files = targetSessionTranscriptKeys
+      ? Array.from(targetSessionTranscriptKeys)
+          .map(sessionTranscriptScopeFromKey)
+          .filter((scope): scope is SessionTranscriptScope => scope !== null)
+      : await listSessionTranscriptsForAgent(this.agentId);
     const sessionPlan = resolveMemorySessionSyncPlan({
       needsFullReindex: params.needsFullReindex,
       files,
-      targetSessionFiles,
-      sessionsDirtyFiles: this.sessionsDirtyFiles,
-      existingRows: targetSessionFiles
+      targetSessionTranscriptKeys,
+      dirtySessionTranscripts: this.dirtySessionTranscripts,
+      existingRows: targetSessionTranscriptKeys
         ? null
         : loadMemorySourceFileState({
             db: this.db,
             source: "sessions",
           }).rows,
-      sessionPathForFile,
+      sessionSourceKeyForTranscript,
     });
     const { activePaths, existingRows, existingHashes, indexAll } = sessionPlan;
-    log.debug("memory sync: indexing session files", {
+    log.debug("memory sync: indexing session transcripts", {
       files: files.length,
       indexAll,
-      dirtyFiles: this.sessionsDirtyFiles.size,
-      targetedFiles: targetSessionFiles?.size ?? 0,
+      dirtyTranscripts: this.dirtySessionTranscripts.size,
+      targetedTranscripts: targetSessionTranscriptKeys?.size ?? 0,
       batch: this.batch.enabled,
       concurrency: this.getIndexConcurrency(),
     });
@@ -866,12 +815,15 @@ export abstract class MemoryManagerSyncOps {
       params.progress.report({
         completed: params.progress.completed,
         total: params.progress.total,
-        label: this.batch.enabled ? "Indexing session files (batch)..." : "Indexing session files…",
+        label: this.batch.enabled
+          ? "Indexing session transcripts (batch)..."
+          : "Indexing session transcripts…",
       });
     }
 
-    const tasks = files.map((absPath) => async () => {
-      if (!indexAll && !this.sessionsDirtyFiles.has(absPath)) {
+    const tasks = files.map((scope) => async () => {
+      const scopeKey = sessionTranscriptScopeKey(scope);
+      if (!indexAll && !this.dirtySessionTranscripts.has(scopeKey)) {
         if (params.progress) {
           params.progress.completed += 1;
           params.progress.report({
@@ -881,7 +833,7 @@ export abstract class MemoryManagerSyncOps {
         }
         return;
       }
-      const entry = await buildSessionEntry(absPath);
+      const entry = await buildSessionTranscriptEntry(scope);
       if (!entry) {
         if (params.progress) {
           params.progress.completed += 1;
@@ -906,11 +858,11 @@ export abstract class MemoryManagerSyncOps {
             total: params.progress.total,
           });
         }
-        this.resetSessionDelta(absPath, entry.size);
+        this.resetSessionDelta(scopeKey, entry.size, entry.messageCount);
         return;
       }
       await this.indexFile(entry, { source: "sessions", content: entry.content });
-      this.resetSessionDelta(absPath, entry.size);
+      this.resetSessionDelta(scopeKey, entry.size, entry.messageCount);
       if (params.progress) {
         params.progress.completed += 1;
         params.progress.report({
@@ -978,7 +930,7 @@ export abstract class MemoryManagerSyncOps {
   protected async runSync(params?: {
     reason?: string;
     force?: boolean;
-    sessionFiles?: string[];
+    sessionTranscriptScopes?: MemorySessionTranscriptScope[];
     progress?: (update: MemorySyncProgressUpdate) => void;
   }) {
     const progress = params?.progress ? this.createSyncProgress(params.progress) : undefined;
@@ -1001,19 +953,17 @@ export abstract class MemoryManagerSyncOps {
         maxFileBytes: this.settings.multimodal.maxFileBytes,
       },
     });
-    const targetSessionFiles = this.normalizeTargetSessionFiles(params?.sessionFiles);
-    const hasTargetSessionFiles = targetSessionFiles !== null;
+    const targetSessionTranscriptKeys = this.normalizeTargetSessionTranscripts(params);
+    const hasTargetSessionTranscripts = targetSessionTranscriptKeys !== null;
     const targetedSessionSync = await runMemoryTargetedSessionSync({
       hasSessionSource: this.sources.has("sessions"),
-      targetSessionFiles,
+      targetSessionTranscriptKeys,
       reason: params?.reason,
       progress: progress ?? undefined,
-      useUnsafeReindex:
-        process.env.OPENCLAW_TEST_FAST === "1" &&
-        process.env.OPENCLAW_TEST_MEMORY_UNSAFE_REINDEX === "1",
-      sessionsDirtyFiles: this.sessionsDirtyFiles,
-      syncSessionFiles: async (targetedParams) => {
-        await this.syncSessionFiles(targetedParams);
+      useUnsafeReindex: this.shouldUseInPlaceReindex(),
+      dirtySessionTranscripts: this.dirtySessionTranscripts,
+      syncSessionTranscripts: async (targetedParams) => {
+        await this.syncSessionTranscripts(targetedParams);
       },
       shouldFallbackOnError: (message) => this.shouldFallbackOnError(message),
       activateFallbackProvider: async (reason) => await this.activateFallbackProvider(reason),
@@ -1029,7 +979,7 @@ export abstract class MemoryManagerSyncOps {
       return;
     }
     const needsFullReindex =
-      (params?.force && !hasTargetSessionFiles) ||
+      (params?.force && !hasTargetSessionTranscripts) ||
       shouldRunFullMemoryReindex({
         meta,
         // Also detects provider→FTS-only transitions so orphaned old-model FTS rows are cleaned up.
@@ -1044,10 +994,7 @@ export abstract class MemoryManagerSyncOps {
       });
     try {
       if (needsFullReindex) {
-        if (
-          process.env.OPENCLAW_TEST_FAST === "1" &&
-          process.env.OPENCLAW_TEST_MEMORY_UNSAFE_REINDEX === "1"
-        ) {
+        if (this.shouldUseInPlaceReindex()) {
           await this.runUnsafeReindex({
             reason: params?.reason,
             force: params?.force,
@@ -1065,7 +1012,7 @@ export abstract class MemoryManagerSyncOps {
 
       const shouldSyncMemory =
         this.sources.has("memory") &&
-        ((!hasTargetSessionFiles && params?.force) || needsFullReindex || this.dirty);
+        ((!hasTargetSessionTranscripts && params?.force) || needsFullReindex || this.dirty);
       const shouldSyncSessions = this.shouldSyncSessions(params, needsFullReindex);
 
       if (shouldSyncMemory) {
@@ -1074,14 +1021,16 @@ export abstract class MemoryManagerSyncOps {
       }
 
       if (shouldSyncSessions) {
-        await this.syncSessionFiles({
+        await this.syncSessionTranscripts({
           needsFullReindex,
-          targetSessionFiles: targetSessionFiles ? Array.from(targetSessionFiles) : undefined,
+          targetSessionTranscriptKeys: targetSessionTranscriptKeys
+            ? Array.from(targetSessionTranscriptKeys)
+            : undefined,
           progress: progress ?? undefined,
         });
         this.sessionsDirty = false;
-        this.sessionsDirtyFiles.clear();
-      } else if (this.sessionsDirtyFiles.size > 0) {
+        this.dirtySessionTranscripts.clear();
+      } else if (this.dirtySessionTranscripts.size > 0) {
         this.sessionsDirty = true;
       } else {
         this.sessionsDirty = false;
@@ -1237,10 +1186,13 @@ export abstract class MemoryManagerSyncOps {
           }
 
           if (shouldSyncSessions) {
-            await this.syncSessionFiles({ needsFullReindex: true, progress: params.progress });
+            await this.syncSessionTranscripts({
+              needsFullReindex: true,
+              progress: params.progress,
+            });
             this.sessionsDirty = false;
-            this.sessionsDirtyFiles.clear();
-          } else if (this.sessionsDirtyFiles.size > 0) {
+            this.dirtySessionTranscripts.clear();
+          } else if (this.dirtySessionTranscripts.size > 0) {
             this.sessionsDirty = true;
           } else {
             this.sessionsDirty = false;
@@ -1301,8 +1253,9 @@ export abstract class MemoryManagerSyncOps {
     force?: boolean;
     progress?: MemorySyncProgressState;
   }): Promise<void> {
-    // Perf: for test runs, skip atomic temp-db swapping. The index is isolated
-    // under the per-test HOME anyway, and this cuts substantial fs+sqlite churn.
+    // Managed per-agent DBs cannot use whole-file swaps because the same
+    // database also owns sessions, VFS rows, and runtime state. Reset only the
+    // memory tables in place.
     this.resetIndex();
 
     const shouldSyncMemory = this.sources.has("memory");
@@ -1317,10 +1270,10 @@ export abstract class MemoryManagerSyncOps {
     }
 
     if (shouldSyncSessions) {
-      await this.syncSessionFiles({ needsFullReindex: true, progress: params.progress });
+      await this.syncSessionTranscripts({ needsFullReindex: true, progress: params.progress });
       this.sessionsDirty = false;
-      this.sessionsDirtyFiles.clear();
-    } else if (this.sessionsDirtyFiles.size > 0) {
+      this.dirtySessionTranscripts.clear();
+    } else if (this.dirtySessionTranscripts.size > 0) {
       this.sessionsDirty = true;
     } else {
       this.sessionsDirty = false;
@@ -1352,6 +1305,14 @@ export abstract class MemoryManagerSyncOps {
     this.pruneEmbeddingCacheIfNeeded?.();
   }
 
+  private shouldUseInPlaceReindex(): boolean {
+    return (
+      this.settings.store.managedAgentDatabase ||
+      (process.env.OPENCLAW_TEST_FAST === "1" &&
+        process.env.OPENCLAW_TEST_MEMORY_UNSAFE_REINDEX === "1")
+    );
+  }
+
   private resetIndex() {
     this.db.exec(`DELETE FROM files`);
     this.db.exec(`DELETE FROM chunks`);
@@ -1363,7 +1324,7 @@ export abstract class MemoryManagerSyncOps {
     this.ensureSchema();
     this.dropVectorTable();
     this.vector.dims = undefined;
-    this.sessionsDirtyFiles.clear();
+    this.dirtySessionTranscripts.clear();
   }
 
   protected readMeta(): MemoryIndexMeta | null {

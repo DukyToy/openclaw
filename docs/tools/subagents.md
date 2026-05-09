@@ -50,9 +50,9 @@ session**:
 Use top-level [`/steer <message>`](/tools/steer) to steer the current requester session's active run. Use `/subagents steer <id|#> <message>` when the target is a child run.
 
 `/subagents info` shows run metadata (status, timestamps, session id,
-transcript path, cleanup). Use `sessions_history` for a bounded,
-safety-filtered recall view; inspect the transcript path on disk when you
-need the raw full transcript.
+transcript locator, cleanup). Use `sessions_history` for a bounded,
+safety-filtered recall view; inspect the SQLite transcript rows or export a
+debug bundle when you need the raw full transcript.
 
 ### Thread binding controls
 
@@ -447,7 +447,7 @@ Announce payloads include a stats line at the end (even when wrapped):
 - Runtime (e.g. `runtime 5m12s`).
 - Token usage (input/output/total).
 - Estimated cost when model pricing is configured (`models.providers.*.models[].cost`).
-- `sessionKey`, `sessionId`, and transcript path so the main agent can fetch history via `sessions_history` or inspect the file on disk.
+- `sessionKey` and `sessionId` so the main agent can fetch history via `sessions_history` or inspect the SQLite transcript rows.
 
 Internal metadata is meant for orchestration only; user-facing replies
 should be rewritten in normal assistant voice.

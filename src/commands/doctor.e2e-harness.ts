@@ -141,6 +141,9 @@ export const autoMigrateLegacyStateDir = vi.fn().mockResolvedValue({
   changes: [],
   warnings: [],
 }) as unknown as MockFn;
+export const createPreMigrationBackup = vi
+  .fn()
+  .mockResolvedValue("/tmp/openclaw-backup.tgz") as unknown as MockFn;
 export const runChannelPluginStartupMaintenance = vi
   .fn()
   .mockResolvedValue(undefined) as unknown as MockFn;
@@ -191,6 +194,8 @@ function createLegacyStateMigrationDetectionResult(params?: {
     targetAgentId: "main",
     targetMainKey: "main",
     targetScope: undefined,
+    cfg: {},
+    env: process.env,
     stateDir: "/tmp/state",
     oauthDir: "/tmp/oauth",
     sessions: {
@@ -414,6 +419,7 @@ vi.mock("../daemon/service.js", () => ({
 }));
 
 vi.mock("../pairing/pairing-store.js", () => ({
+  legacyChannelPairingFilesExist: vi.fn().mockResolvedValue(false),
   readChannelAllowFromStore: vi.fn().mockResolvedValue([]),
   upsertChannelPairingRequest: vi.fn().mockResolvedValue({ code: "000000", created: false }),
 }));
@@ -455,6 +461,10 @@ vi.mock("./doctor-state-migrations.js", () => ({
   runLegacyStateMigrations,
 }));
 
+vi.mock("../commands/migrate/apply.js", () => ({
+  createPreMigrationBackup,
+}));
+
 vi.mock("../channels/plugins/lifecycle-startup.js", () => ({
   runChannelPluginStartupMaintenance,
 }));
@@ -491,6 +501,7 @@ export async function arrangeLegacyStateMigrationTest(): Promise<{
   runtime: { log: MockFn; error: MockFn; exit: MockFn };
   detectLegacyStateMigrations: MockFn;
   runLegacyStateMigrations: MockFn;
+  createPreMigrationBackup: MockFn;
 }> {
   mockDoctorConfigSnapshot();
 
@@ -499,6 +510,7 @@ export async function arrangeLegacyStateMigrationTest(): Promise<{
 
   detectLegacyStateMigrations.mockClear();
   runLegacyStateMigrations.mockClear();
+  createPreMigrationBackup.mockClear();
   detectLegacyStateMigrations.mockResolvedValueOnce(
     createLegacyStateMigrationDetectionResult({
       hasLegacySessions: true,
@@ -517,6 +529,7 @@ export async function arrangeLegacyStateMigrationTest(): Promise<{
     runtime,
     detectLegacyStateMigrations,
     runLegacyStateMigrations,
+    createPreMigrationBackup,
   };
 }
 

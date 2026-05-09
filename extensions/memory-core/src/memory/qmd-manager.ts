@@ -6,7 +6,6 @@ import path from "node:path";
 import readline from "node:readline";
 import chokidar, { type FSWatcher } from "chokidar";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
-import { withFileLock } from "openclaw/plugin-sdk/file-lock";
 import {
   createSubsystemLogger,
   isPathInside,
@@ -19,16 +18,16 @@ import {
   type OpenClawConfig,
 } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import {
-  buildSessionEntry,
+  buildSessionTranscriptEntry,
   deriveQmdScopeChannel,
   deriveQmdScopeChatType,
   isQmdScopeAllowed,
-  listSessionFilesForAgent,
+  listSessionTranscriptsForAgent,
   parseQmdQueryJson,
   resolveCliSpawnInvocation,
   runCliCommand,
   type QmdQueryResult,
-  type SessionFileEntry,
+  type SessionTranscriptEntry,
 } from "openclaw/plugin-sdk/memory-core-host-engine-qmd";
 import {
   buildMemoryReadResult,
@@ -43,12 +42,14 @@ import {
   type MemorySearchManager,
   type MemorySearchRuntimeDebug,
   type MemorySearchResult,
+  type MemorySessionTranscriptScope,
   type MemorySource,
   type MemorySyncProgressUpdate,
   type ResolvedMemoryBackendConfig,
   type ResolvedQmdConfig,
   type ResolvedQmdMcporterConfig,
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
+import { withOpenClawStateLock } from "openclaw/plugin-sdk/sqlite-state-lock";
 import {
   localeLowercasePreservingWhitespace,
   normalizeLowercaseStringOrEmpty,
@@ -1293,11 +1294,15 @@ export class QmdMemoryManager implements MemorySearchManager {
   async sync(params?: {
     reason?: string;
     force?: boolean;
-    sessionFiles?: string[];
+    sessionTranscriptScopes?: MemorySessionTranscriptScope[];
     progress?: (update: MemorySyncProgressUpdate) => void;
   }): Promise<void> {
-    if (params?.sessionFiles?.some((sessionFile) => sessionFile.trim().length > 0)) {
-      log.debug("qmd sync ignoring targeted sessionFiles hint; running regular update");
+    if (
+      params?.sessionTranscriptScopes?.some(
+        (scope) => scope.agentId.trim() && scope.sessionId.trim(),
+      )
+    ) {
+      log.debug("qmd sync ignoring targeted session transcript hint; running regular update");
     }
     if (params?.progress) {
       params.progress({ completed: 0, total: 1, label: "Updating QMD index…" });
@@ -1721,7 +1726,6 @@ export class QmdMemoryManager implements MemorySearchManager {
   }
 
   private async withQmdEmbedLock<T>(task: () => Promise<T>): Promise<T> {
-    const lockPath = path.join(this.stateDir, "qmd", "embed.lock");
     const queue = getQmdEmbedQueueState();
     const previous = queue.tail;
     let releaseCurrent!: () => void;
@@ -1734,8 +1738,8 @@ export class QmdMemoryManager implements MemorySearchManager {
     );
     await previous.catch(() => undefined);
     try {
-      return await withFileLock(
-        lockPath,
+      return await withOpenClawStateLock(
+        `qmd:embed:${this.qmdDir}`,
         resolveQmdEmbedLockOptions(this.qmd.update.embedTimeoutMs),
         task,
       );
@@ -2217,7 +2221,7 @@ export class QmdMemoryManager implements MemorySearchManager {
     this.db = new DatabaseSync(this.indexPath, { readOnly: true });
     // busy_timeout is per-connection; set it on every open so concurrent
     // processes retry instead of failing immediately with SQLITE_BUSY.
-    // Use a lower value than the write path (5 s) because this read-only
+    // Use a lower value than the memory write path because this read-only
     // connection runs synchronous queries on the main thread via DatabaseSync.
     // In WAL mode readers rarely block, so 1 s is a safe upper bound.
     this.db.exec("PRAGMA busy_timeout = 1000");
@@ -2231,30 +2235,31 @@ export class QmdMemoryManager implements MemorySearchManager {
     const exportDir = this.sessionExporter.dir;
     await fs.mkdir(exportDir, { recursive: true });
     const exportRoot = await root(exportDir);
-    const files = await listSessionFilesForAgent(this.agentId);
+    const scopes = await listSessionTranscriptsForAgent(this.agentId);
     const keep = new Set<string>();
     const tracked = new Set<string>();
     const cutoff = this.sessionExporter.retentionMs
       ? Date.now() - this.sessionExporter.retentionMs
       : null;
-    for (const sessionFile of files) {
-      const entry = await buildSessionEntry(sessionFile);
+    for (const scope of scopes) {
+      const entry = await buildSessionTranscriptEntry(scope);
       if (!entry) {
         continue;
       }
       if (cutoff && entry.mtimeMs < cutoff) {
         continue;
       }
-      const targetName = `${path.basename(sessionFile, ".jsonl")}.md`;
+      const targetName = `${scope.sessionId}.md`;
       const target = path.join(exportDir, targetName);
-      tracked.add(sessionFile);
-      const state = this.exportedSessionState.get(sessionFile);
+      const scopeKey = `${scope.agentId}/${scope.sessionId}`;
+      tracked.add(scopeKey);
+      const state = this.exportedSessionState.get(scopeKey);
       if (!state || state.hash !== entry.hash || state.mtimeMs !== entry.mtimeMs) {
         await exportRoot.write(targetName, this.renderSessionMarkdown(entry), {
           encoding: "utf-8",
         });
       }
-      this.exportedSessionState.set(sessionFile, {
+      this.exportedSessionState.set(scopeKey, {
         hash: entry.hash,
         mtimeMs: entry.mtimeMs,
         target,
@@ -2271,15 +2276,15 @@ export class QmdMemoryManager implements MemorySearchManager {
         await exportRoot.remove(name).catch(() => undefined);
       }
     }
-    for (const [sessionFile, state] of this.exportedSessionState) {
-      if (!tracked.has(sessionFile) || !isPathInside(exportDir, state.target)) {
-        this.exportedSessionState.delete(sessionFile);
+    for (const [scopeKey, state] of this.exportedSessionState) {
+      if (!tracked.has(scopeKey) || !isPathInside(exportDir, state.target)) {
+        this.exportedSessionState.delete(scopeKey);
       }
     }
   }
 
-  private renderSessionMarkdown(entry: SessionFileEntry): string {
-    const header = `# Session ${path.basename(entry.absPath, path.extname(entry.absPath))}`;
+  private renderSessionMarkdown(entry: SessionTranscriptEntry): string {
+    const header = `# Session ${entry.scope.sessionId}`;
     const body = entry.content?.trim().length ? entry.content.trim() : "(empty)";
     return `${header}\n\n${body}\n`;
   }

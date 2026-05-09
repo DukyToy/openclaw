@@ -4,7 +4,10 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
 import type { SessionEntry } from "../../config/sessions.js";
+import { upsertSessionEntry } from "../../config/sessions/store.js";
+import { replaceSqliteSessionTranscriptEvents } from "../../config/sessions/transcript-store.sqlite.js";
 import type { HookRunner } from "../../plugins/hooks.js";
+import { closeOpenClawAgentDatabasesForTest } from "../../state/openclaw-agent-db.js";
 import { initSessionState } from "./session.js";
 
 const hookRunnerMocks = vi.hoisted(() => ({
@@ -39,56 +42,32 @@ vi.mock("../../plugin-sdk/browser-maintenance.js", () => ({
   closeTrackedBrowserTabsForSessions: sessionCleanupMocks.closeTrackedBrowserTabsForSessions,
 }));
 
-vi.mock("../../agents/session-write-lock.js", async () => {
-  const actual = await vi.importActual<typeof import("../../agents/session-write-lock.js")>(
-    "../../agents/session-write-lock.js",
-  );
-  return {
-    ...actual,
-    acquireSessionWriteLock: vi.fn(async () => ({ release: async () => {} })),
-    resolveSessionLockMaxHoldFromTimeout: vi.fn(
-      ({
-        timeoutMs,
-        graceMs = 2 * 60 * 1000,
-        minMs = 5 * 60 * 1000,
-      }: {
-        timeoutMs: number;
-        graceMs?: number;
-        minMs?: number;
-      }) => Math.max(minMs, timeoutMs + graceMs),
-    ),
-  };
-});
-
-async function createStorePath(prefix: string): Promise<string> {
+async function createFixtureDir(prefix: string): Promise<string> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), `${prefix}-`));
-  return path.join(root, "sessions.json");
+  vi.stubEnv("OPENCLAW_STATE_DIR", root);
+  return root;
 }
 
-async function writeStore(
-  storePath: string,
+async function writeSessionRows(
   store: Record<string, SessionEntry | Record<string, unknown>>,
 ): Promise<void> {
-  await fs.mkdir(path.dirname(storePath), { recursive: true });
-  await fs.writeFile(storePath, JSON.stringify(store), "utf-8");
+  for (const [sessionKey, entry] of Object.entries(store)) {
+    upsertSessionEntry({ agentId: "main", sessionKey, entry: entry as SessionEntry });
+  }
 }
 
-async function writeTranscript(
-  storePath: string,
-  sessionId: string,
-  text = "hello",
-): Promise<string> {
-  const transcriptPath = path.join(path.dirname(storePath), `${sessionId}.jsonl`);
-  await fs.writeFile(
-    transcriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: `${sessionId}-m1`,
-      message: { role: "user", content: text },
-    })}\n`,
-    "utf-8",
-  );
-  return transcriptPath;
+async function writeTranscript(sessionId: string, text = "hello"): Promise<void> {
+  replaceSqliteSessionTranscriptEvents({
+    agentId: "main",
+    sessionId,
+    events: [
+      {
+        type: "message",
+        id: `${sessionId}-m1`,
+        message: { role: "user", content: text },
+      },
+    ],
+  });
 }
 
 async function createStoredSession(params: {
@@ -97,17 +76,15 @@ async function createStoredSession(params: {
   sessionId: string;
   text?: string;
   updatedAt?: number;
-}): Promise<{ storePath: string; transcriptPath: string }> {
-  const storePath = await createStorePath(params.prefix);
-  const transcriptPath = await writeTranscript(storePath, params.sessionId, params.text);
-  await writeStore(storePath, {
+}): Promise<void> {
+  await createFixtureDir(params.prefix);
+  await writeTranscript(params.sessionId, params.text);
+  await writeSessionRows({
     [params.sessionKey]: {
       sessionId: params.sessionId,
-      sessionFile: transcriptPath,
       updatedAt: params.updatedAt ?? Date.now(),
     },
   });
-  return { storePath, transcriptPath };
 }
 
 type SessionResetConfig = NonNullable<NonNullable<OpenClawConfig["session"]>["reset"]>;
@@ -120,12 +97,9 @@ async function initStoredSessionState(params: {
   updatedAt: number;
   reset?: SessionResetConfig;
 }): Promise<void> {
-  const { storePath } = await createStoredSession(params);
+  await createStoredSession(params);
   const cfg = {
-    session: {
-      store: storePath,
-      ...(params.reset ? { reset: params.reset } : {}),
-    },
+    session: params.reset ? { reset: params.reset } : {},
   } as OpenClawConfig;
 
   await initSessionState({
@@ -152,13 +126,15 @@ describe("session hook context wiring", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    closeOpenClawAgentDatabasesForTest();
+    vi.unstubAllEnvs();
   });
 
   it("passes sessionKey to session_start hook context", async () => {
     const sessionKey = "agent:main:telegram:direct:123";
-    const storePath = await createStorePath("openclaw-session-hook-start");
-    await writeStore(storePath, {});
-    const cfg = { session: { store: storePath } } as OpenClawConfig;
+    await createFixtureDir("openclaw-session-hook-start");
+    await writeSessionRows({});
+    const cfg = { session: {} } as OpenClawConfig;
 
     await initSessionState({
       ctx: { Body: "hello", SessionKey: sessionKey },
@@ -175,12 +151,12 @@ describe("session hook context wiring", () => {
 
   it("passes sessionKey to session_end hook context on reset", async () => {
     const sessionKey = "agent:main:telegram:direct:123";
-    const { storePath } = await createStoredSession({
+    await createStoredSession({
       prefix: "openclaw-session-hook-end",
       sessionKey,
       sessionId: "old-session",
     });
-    const cfg = { session: { store: storePath } } as OpenClawConfig;
+    const cfg = { session: {} } as OpenClawConfig;
 
     await initSessionState({
       ctx: { Body: "/new", SessionKey: sessionKey },
@@ -194,11 +170,9 @@ describe("session hook context wiring", () => {
     expect(event).toMatchObject({
       sessionKey,
       reason: "new",
-      transcriptArchived: true,
     });
     expect(context).toMatchObject({ sessionKey, agentId: "main" });
     expect(context).toMatchObject({ sessionId: event?.sessionId });
-    expect(event?.sessionFile).toContain(".jsonl.reset.");
 
     const [startEvent, startContext] = hookRunnerMocks.runSessionStart.mock.calls[0] ?? [];
     expect(startEvent).toMatchObject({ resumedFrom: "old-session" });
@@ -208,13 +182,13 @@ describe("session hook context wiring", () => {
 
   it("marks explicit /reset rollovers with reason reset", async () => {
     const sessionKey = "agent:main:telegram:direct:456";
-    const { storePath } = await createStoredSession({
+    await createStoredSession({
       prefix: "openclaw-session-hook-explicit-reset",
       sessionKey,
       sessionId: "reset-session",
       text: "reset me",
     });
-    const cfg = { session: { store: storePath } } as OpenClawConfig;
+    const cfg = { session: {} } as OpenClawConfig;
 
     await initSessionState({
       ctx: { Body: "/reset", SessionKey: sessionKey },
@@ -228,7 +202,7 @@ describe("session hook context wiring", () => {
 
   it("maps custom reset trigger aliases to the new-session reason", async () => {
     const sessionKey = "agent:main:telegram:direct:alias";
-    const { storePath } = await createStoredSession({
+    await createStoredSession({
       prefix: "openclaw-session-hook-reset-alias",
       sessionKey,
       sessionId: "alias-session",
@@ -236,7 +210,6 @@ describe("session hook context wiring", () => {
     });
     const cfg = {
       session: {
-        store: storePath,
         resetTriggers: ["/fresh"],
       },
     } as OpenClawConfig;
@@ -251,7 +224,7 @@ describe("session hook context wiring", () => {
     expect(event).toMatchObject({ reason: "new" });
   });
 
-  it("marks daily stale rollovers and exposes the archived transcript path", async () => {
+  it("marks daily stale rollovers without exposing transcript path metadata", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(2026, 0, 18, 5, 0, 0));
@@ -268,9 +241,7 @@ describe("session hook context wiring", () => {
       const [startEvent] = hookRunnerMocks.runSessionStart.mock.calls[0] ?? [];
       expect(event).toMatchObject({
         reason: "daily",
-        transcriptArchived: true,
       });
-      expect(event?.sessionFile).toContain(".jsonl.reset.");
       expect(event?.nextSessionId).toBe(startEvent?.sessionId);
     } finally {
       vi.useRealTimers();

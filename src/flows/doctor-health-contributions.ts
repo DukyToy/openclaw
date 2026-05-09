@@ -224,6 +224,7 @@ async function runClaudeCliHealth(ctx: DoctorHealthFlowContext): Promise<void> {
 async function runLegacyStateHealth(ctx: DoctorHealthFlowContext): Promise<void> {
   const { detectLegacyStateMigrations, runLegacyStateMigrations } =
     await import("../commands/doctor-state-migrations.js");
+  const { createPreMigrationBackup } = await import("../commands/migrate/apply.js");
   const { note } = await import("../terminal/note.js");
   const legacyState = await detectLegacyStateMigrations({ cfg: ctx.cfg });
   if (legacyState.preview.length === 0) {
@@ -240,8 +241,13 @@ async function runLegacyStateHealth(ctx: DoctorHealthFlowContext): Promise<void>
   if (!migrate) {
     return;
   }
+  const backupPath = await createPreMigrationBackup({});
+  if (backupPath) {
+    note(backupPath, "Backup");
+  }
   const migrated = await runLegacyStateMigrations({
     detected: legacyState,
+    backupPath,
   });
   if (migrated.changes.length > 0) {
     note(migrated.changes.join("\n"), "Doctor changes");
@@ -330,11 +336,6 @@ async function runCodexSessionRouteHealth(ctx: DoctorHealthFlowContext): Promise
   }
 }
 
-async function runSessionLocksHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteSessionLockHealth } = await import("../commands/doctor-session-locks.js");
-  await noteSessionLockHealth({ shouldRepair: ctx.prompter.shouldRepair });
-}
-
 async function runSessionTranscriptsHealth(ctx: DoctorHealthFlowContext): Promise<void> {
   const { noteSessionTranscriptHealth } = await import("../commands/doctor-session-transcripts.js");
   await noteSessionTranscriptHealth({ shouldRepair: ctx.prompter.shouldRepair });
@@ -348,6 +349,15 @@ async function runLegacyCronHealth(ctx: DoctorHealthFlowContext): Promise<void> 
     cfg: ctx.cfg,
     options: ctx.options,
     prompter: ctx.prompter,
+  });
+}
+
+async function runSqliteStateMigrationHealth(ctx: DoctorHealthFlowContext): Promise<void> {
+  const { maybeRepairLegacyRuntimeStateFiles } = await import("../commands/doctor-sqlite-state.js");
+  await maybeRepairLegacyRuntimeStateFiles({
+    prompter: ctx.prompter,
+    env: ctx.env ?? process.env,
+    cfg: ctx.cfg,
   });
 }
 
@@ -688,6 +698,11 @@ export function resolveDoctorHealthContributions(): DoctorHealthContribution[] {
       run: runPluginRegistryHealth,
     }),
     createDoctorHealthContribution({
+      id: "doctor:session-transcripts",
+      label: "Session transcripts",
+      run: runSessionTranscriptsHealth,
+    }),
+    createDoctorHealthContribution({
       id: "doctor:state-integrity",
       label: "State integrity",
       run: runStateIntegrityHealth,
@@ -698,19 +713,14 @@ export function resolveDoctorHealthContributions(): DoctorHealthContribution[] {
       run: runCodexSessionRouteHealth,
     }),
     createDoctorHealthContribution({
-      id: "doctor:session-locks",
-      label: "Session locks",
-      run: runSessionLocksHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:session-transcripts",
-      label: "Session transcripts",
-      run: runSessionTranscriptsHealth,
-    }),
-    createDoctorHealthContribution({
       id: "doctor:legacy-cron",
       label: "Legacy cron",
       run: runLegacyCronHealth,
+    }),
+    createDoctorHealthContribution({
+      id: "doctor:sqlite-state",
+      label: "SQLite state",
+      run: runSqliteStateMigrationHealth,
     }),
     createDoctorHealthContribution({
       id: "doctor:sandbox",

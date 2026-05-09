@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { importLegacyDeviceIdentityFileToSqlite } from "../commands/doctor/legacy/device-identity.js";
 import { withTempDir } from "../test-utils/temp-dir.js";
 import {
   deriveDeviceIdFromPublicKey,
@@ -32,23 +33,31 @@ describe("device identity crypto helpers", () => {
       const created = loadOrCreateDeviceIdentity(identityPath);
 
       expect(loadDeviceIdentityIfPresent(identityPath)).toEqual(created);
+      expect(fs.existsSync(identityPath)).toBe(false);
+      expect(fs.existsSync(`${identityPath}.sqlite`)).toBe(false);
     });
   });
 
   it("does not repair mismatched stored device ids in read-only mode", async () => {
     await withTempDir("openclaw-device-identity-readonly-", async (dir) => {
       const identityPath = path.join(dir, "identity", "device.json");
-      loadOrCreateDeviceIdentity(identityPath);
-      const stored = JSON.parse(fs.readFileSync(identityPath, "utf8")) as Record<string, unknown>;
+      const created = loadOrCreateDeviceIdentity(identityPath);
+      const stored = {
+        version: 1,
+        deviceId: created.deviceId,
+        publicKeyPem: created.publicKeyPem,
+        privateKeyPem: created.privateKeyPem,
+        createdAtMs: Date.now(),
+      };
+      fs.mkdirSync(path.dirname(identityPath), { recursive: true });
       fs.writeFileSync(
         identityPath,
         `${JSON.stringify({ ...stored, deviceId: "mismatched" }, null, 2)}\n`,
         "utf8",
       );
-      const before = fs.readFileSync(identityPath, "utf8");
+      importLegacyDeviceIdentityFileToSqlite({ ...process.env, OPENCLAW_STATE_DIR: dir });
 
       expect(loadDeviceIdentityIfPresent(identityPath)).toBeNull();
-      expect(fs.readFileSync(identityPath, "utf8")).toBe(before);
     });
   });
 

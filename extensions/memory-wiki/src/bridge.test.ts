@@ -8,11 +8,14 @@ import {
 } from "openclaw/plugin-sdk/memory-host-core";
 import {
   appendMemoryHostEvent,
-  resolveMemoryHostEventLogPath,
+  readMemoryHostEvents,
+  renderMemoryHostEventsJsonl,
 } from "openclaw/plugin-sdk/memory-host-events";
+import { resetPluginStateStoreForTests } from "openclaw/plugin-sdk/plugin-state-runtime";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../api.js";
 import { syncMemoryWikiBridgeSources } from "./bridge.js";
+import { readMemoryWikiLogEntries } from "./log.js";
 import { createMemoryWikiTestHarness } from "./test-helpers.js";
 
 const { createVault } = createMemoryWikiTestHarness();
@@ -34,6 +37,7 @@ describe("syncMemoryWikiBridgeSources", () => {
 
   afterEach(() => {
     clearMemoryPluginState();
+    resetPluginStateStoreForTests();
   });
 
   function nextCaseRoot(name: string): string {
@@ -131,6 +135,9 @@ describe("syncMemoryWikiBridgeSources", () => {
     expect(
       sourcePages.reduce((count, name) => count + (name.startsWith("bridge-") ? 1 : 0), 0),
     ).toBe(3);
+    await expect(
+      fs.stat(path.join(vaultDir, ".openclaw-wiki", "source-sync.json")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
 
     const memoryPage = await fs.readFile(path.join(vaultDir, first.pagePaths[0] ?? ""), "utf8");
     expect(memoryPage).toContain("sourceType: memory-bridge");
@@ -143,10 +150,7 @@ describe("syncMemoryWikiBridgeSources", () => {
     expect(second.skippedCount).toBe(3);
     expect(second.removedCount).toBe(0);
 
-    const logLines = (await fs.readFile(path.join(vaultDir, ".openclaw-wiki", "log.jsonl"), "utf8"))
-      .trim()
-      .split("\n");
-    expect(logLines).toHaveLength(2);
+    await expect(readMemoryWikiLogEntries(vaultDir)).resolves.toHaveLength(2);
   });
 
   it("returns a no-op result outside bridge mode", async () => {
@@ -227,14 +231,18 @@ describe("syncMemoryWikiBridgeSources", () => {
         },
       ],
     });
+    const eventContent = renderMemoryHostEventsJsonl(await readMemoryHostEvents({ workspaceDir }));
     registerBridgeArtifacts([
       {
         kind: "event-log",
         workspaceDir,
         relativePath: "memory/.dreams/events.jsonl",
-        absolutePath: resolveMemoryHostEventLogPath(workspaceDir),
+        absolutePath: "sqlite:plugin_state_entries/memory-core/memory-host.events",
         agentIds: ["main"],
         contentType: "json",
+        content: eventContent,
+        sizeBytes: Buffer.byteLength(eventContent),
+        updatedAtMs: Date.parse("2026-04-05T12:00:00.000Z"),
       },
     ]);
 

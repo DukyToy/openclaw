@@ -1,8 +1,10 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
 import { promisify } from "node:util";
 import { formatCliCommand } from "../cli/command-format.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { resolveCronStorePath, loadCronStore, saveCronStore } from "../cron/store.js";
+import { resolveCronRunLogPruneOptions } from "../cron/run-log.js";
+import { resolveCronStoreKey, loadCronStore, saveCronStore } from "../cron/store.js";
 import type { CronJob } from "../cron/types.js";
 import {
   normalizeOptionalLowercaseString,
@@ -16,6 +18,17 @@ import {
 } from "./doctor-cron-dreaming-payload-migration.js";
 import { normalizeStoredCronJobs } from "./doctor-cron-store-migration.js";
 import type { DoctorPrompter, DoctorOptions } from "./doctor-prompter.js";
+import {
+  importLegacyCronRunLogFilesToSqlite,
+  legacyCronRunLogFilesExist,
+} from "./doctor/legacy/cron-run-log.js";
+import {
+  importLegacyCronStateFileToSqlite,
+  legacyCronStoreFileExists,
+  legacyCronStateFileExists,
+  loadLegacyCronStoreForMigration,
+  resolveLegacyCronStorePath,
+} from "./doctor/legacy/cron-store.js";
 
 type CronDoctorOutcome = {
   changed: boolean;
@@ -194,10 +207,17 @@ export async function maybeRepairLegacyCronStore(params: {
   options: DoctorOptions;
   prompter: Pick<DoctorPrompter, "confirm">;
 }) {
-  const storePath = resolveCronStorePath(params.cfg.cron?.store);
-  const store = await loadCronStore(storePath);
+  const configuredLegacyStorePath = (params.cfg.cron as { store?: string } | undefined)?.store;
+  const legacyStorePath = resolveLegacyCronStorePath(configuredLegacyStorePath);
+  const storeKey = resolveCronStoreKey();
+  const hasLegacyStoreFile = legacyCronStoreFileExists(legacyStorePath);
+  const hasLegacyStateSidecar = legacyCronStateFileExists(legacyStorePath);
+  const hasLegacyRunLogs = await legacyCronRunLogFilesExist(legacyStorePath);
+  const store =
+    (hasLegacyStoreFile ? await loadLegacyCronStoreForMigration(legacyStorePath) : null) ??
+    (await loadCronStore(storeKey));
   const rawJobs = (store.jobs ?? []) as unknown as Array<Record<string, unknown>>;
-  if (rawJobs.length === 0) {
+  if (rawJobs.length === 0 && !hasLegacyStoreFile && !hasLegacyStateSidecar && !hasLegacyRunLogs) {
     return;
   }
 
@@ -216,15 +236,24 @@ export async function maybeRepairLegacyCronStore(params: {
       `- ${pluralize(dreamingStaleCount, "managed dreaming job")} still has the legacy heartbeat-coupled shape`,
     );
   }
+  if (hasLegacyStoreFile) {
+    previewLines.push("- Job definitions still live in legacy `cron/jobs.json`");
+  }
+  if (hasLegacyStateSidecar) {
+    previewLines.push("- Runtime state still lives in the legacy `jobs-state.json` sidecar");
+  }
+  if (hasLegacyRunLogs) {
+    previewLines.push("- Run history still lives in legacy `cron/runs/*.jsonl` files");
+  }
   if (previewLines.length === 0) {
     return;
   }
 
   note(
     [
-      `Legacy cron job storage detected at ${shortenHomePath(storePath)}.`,
+      `Legacy cron job storage detected at ${shortenHomePath(legacyStorePath)}.`,
       ...previewLines,
-      `Repair with ${formatCliCommand("openclaw doctor --fix")} to normalize the store before the next scheduler run.`,
+      `Repair with ${formatCliCommand("openclaw doctor --fix")} to normalize the store and import runtime state into SQLite before the next scheduler run.`,
     ].join("\n"),
     "Cron",
   );
@@ -242,20 +271,52 @@ export async function maybeRepairLegacyCronStore(params: {
     legacyWebhook,
   });
   const dreamingMigration = migrateLegacyDreamingPayloadShape(rawJobs);
-  const changed = normalized.mutated || notifyMigration.changed || dreamingMigration.changed;
-  if (!changed && notifyMigration.warnings.length === 0) {
+  const changed =
+    normalized.mutated ||
+    notifyMigration.changed ||
+    dreamingMigration.changed ||
+    hasLegacyStoreFile;
+  const hasLegacyImportWork = hasLegacyStateSidecar || hasLegacyRunLogs;
+  if (!changed && !hasLegacyImportWork && notifyMigration.warnings.length === 0) {
     return;
   }
 
   if (changed) {
-    await saveCronStore(storePath, {
+    await saveCronStore(storeKey, {
       version: 1,
       jobs: rawJobs as unknown as CronJob[],
     });
-    note(`Cron store normalized at ${shortenHomePath(storePath)}.`, "Doctor changes");
+    if (hasLegacyStoreFile) {
+      await fs.rm(legacyStorePath, { force: true }).catch(() => undefined);
+    }
+    note(`Cron store normalized at ${shortenHomePath(legacyStorePath)}.`, "Doctor changes");
     if (dreamingMigration.rewrittenCount > 0) {
       note(
         `Rewrote ${pluralize(dreamingMigration.rewrittenCount, "managed dreaming job")} to run as an isolated agent turn so dreaming no longer requires heartbeat.`,
+        "Doctor changes",
+      );
+    }
+  }
+
+  const stateImport = hasLegacyStateSidecar
+    ? await importLegacyCronStateFileToSqlite({ legacyStorePath, storeKey })
+    : { imported: false, importedJobs: 0 };
+  if (stateImport.imported) {
+    note(
+      `Imported ${pluralize(stateImport.importedJobs, "cron runtime state row")} into SQLite.`,
+      "Doctor changes",
+    );
+  }
+
+  if (hasLegacyRunLogs) {
+    const runLogImport = await importLegacyCronRunLogFilesToSqlite({
+      legacyStorePath,
+      storeKey,
+      opts: resolveCronRunLogPruneOptions(params.cfg.cron?.runLog),
+    });
+    if (runLogImport.files > 0) {
+      note(
+        `Imported ${pluralize(runLogImport.imported, "cron run-log row")} from ${pluralize(runLogImport.files, "legacy run-log file")} into SQLite.`,
         "Doctor changes",
       );
     }

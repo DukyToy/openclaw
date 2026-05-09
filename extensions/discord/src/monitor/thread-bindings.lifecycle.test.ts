@@ -710,7 +710,7 @@ describe("thread binding lifecycle", () => {
       vi.setSystemTime(touchedAt);
       manager.touchThread({ threadId: "thread-1" });
 
-      __testing.resetThreadBindingsForTests();
+      __testing.resetThreadBindingsForTests({ clearStore: false });
       const reloaded = createTestThreadBindingManager({
         accountId: "default",
         persist: true,
@@ -1320,7 +1320,7 @@ describe("thread binding lifecycle", () => {
       if (sessionKey === "agent:codex:acp:healthy") {
         return {
           sessionKey,
-          storeSessionKey: sessionKey,
+          rowSessionKey: sessionKey,
           acp: {
             backend: "acpx",
             agent: "codex",
@@ -1333,7 +1333,7 @@ describe("thread binding lifecycle", () => {
       }
       return {
         sessionKey,
-        storeSessionKey: sessionKey,
+        rowSessionKey: sessionKey,
         acp: undefined,
       };
     });
@@ -1361,7 +1361,7 @@ describe("thread binding lifecycle", () => {
     expect(hoisted.sendWebhookMessageDiscord).not.toHaveBeenCalled();
   });
 
-  it("keeps ACP bindings when session store reads fail during startup reconciliation", async () => {
+  it("keeps ACP bindings when SQLite session row reads fail during startup reconciliation", async () => {
     const manager = createTestThreadBindingManager({
       accountId: "default",
       persist: false,
@@ -1382,10 +1382,9 @@ describe("thread binding lifecycle", () => {
 
     hoisted.readAcpSessionEntry.mockReturnValue({
       sessionKey: "agent:codex:acp:uncertain",
-      storeSessionKey: "agent:codex:acp:uncertain",
+      rowSessionKey: "agent:codex:acp:uncertain",
       cfg: EMPTY_DISCORD_TEST_CONFIG,
-      storePath: "/tmp/mock-sessions.json",
-      storeReadFailed: true,
+      readFailed: true,
       entry: undefined,
       acp: undefined,
     });
@@ -1467,7 +1466,7 @@ describe("thread binding lifecycle", () => {
 
     hoisted.readAcpSessionEntry.mockReturnValue({
       sessionKey: "agent:codex:acp:running",
-      storeSessionKey: "agent:codex:acp:running",
+      rowSessionKey: "agent:codex:acp:running",
       acp: {
         backend: "acpx",
         agent: "codex",
@@ -1511,7 +1510,7 @@ describe("thread binding lifecycle", () => {
 
     hoisted.readAcpSessionEntry.mockReturnValue({
       sessionKey: "agent:codex:acp:running-uncertain",
-      storeSessionKey: "agent:codex:acp:running-uncertain",
+      rowSessionKey: "agent:codex:acp:running-uncertain",
       acp: {
         backend: "acpx",
         agent: "codex",
@@ -1559,7 +1558,7 @@ describe("thread binding lifecycle", () => {
 
     hoisted.readAcpSessionEntry.mockReturnValue({
       sessionKey: "agent:codex:acp:error",
-      storeSessionKey: "agent:codex:acp:error",
+      rowSessionKey: "agent:codex:acp:error",
       acp: {
         backend: "acpx",
         agent: "codex",
@@ -1617,7 +1616,7 @@ describe("thread binding lifecycle", () => {
       const sessionKey = (paramsUnknown as { sessionKey?: string }).sessionKey ?? "";
       return {
         sessionKey,
-        storeSessionKey: sessionKey,
+        rowSessionKey: sessionKey,
         acp: {
           backend: "acpx",
           agent: "codex",
@@ -1687,7 +1686,7 @@ describe("thread binding lifecycle", () => {
       const sessionKey = (paramsUnknown as { sessionKey?: string }).sessionKey ?? "";
       return {
         sessionKey,
-        storeSessionKey: sessionKey,
+        rowSessionKey: sessionKey,
         acp: {
           backend: "acpx",
           agent: "codex",
@@ -1741,45 +1740,32 @@ describe("thread binding lifecycle", () => {
     process.env.OPENCLAW_STATE_DIR = stateDir;
     try {
       __testing.resetThreadBindingsForTests();
-      const bindingsPath = __testing.resolveThreadBindingsPath();
-      fs.mkdirSync(path.dirname(bindingsPath), { recursive: true });
       const boundAt = Date.now() - 10_000;
       const expiresAt = boundAt + 60_000;
-      fs.writeFileSync(
-        bindingsPath,
-        JSON.stringify(
-          {
-            version: 1,
-            bindings: {
-              "thread-legacy-active": {
-                accountId: "default",
-                channelId: "parent-1",
-                threadId: "thread-legacy-active",
-                targetKind: "subagent",
-                targetSessionKey: "agent:main:subagent:legacy-active",
-                agentId: "main",
-                boundBy: "system",
-                boundAt,
-                expiresAt,
-              },
-              "thread-legacy-disabled": {
-                accountId: "default",
-                channelId: "parent-1",
-                threadId: "thread-legacy-disabled",
-                targetKind: "subagent",
-                targetSessionKey: "agent:main:subagent:legacy-disabled",
-                agentId: "main",
-                boundBy: "system",
-                boundAt,
-                expiresAt: 0,
-              },
-            },
-          },
-          null,
-          2,
-        ),
-        "utf-8",
-      );
+      __testing.seedThreadBindingStoreForTests("default:thread-legacy-active", {
+        accountId: "default",
+        channelId: "parent-1",
+        threadId: "thread-legacy-active",
+        targetKind: "subagent",
+        targetSessionKey: "agent:main:subagent:legacy-active",
+        agentId: "main",
+        boundBy: "system",
+        boundAt,
+        lastActivityAt: boundAt,
+        expiresAt,
+      });
+      __testing.seedThreadBindingStoreForTests("default:thread-legacy-disabled", {
+        accountId: "default",
+        channelId: "parent-1",
+        threadId: "thread-legacy-disabled",
+        targetKind: "subagent",
+        targetSessionKey: "agent:main:subagent:legacy-disabled",
+        agentId: "main",
+        boundBy: "system",
+        boundAt,
+        lastActivityAt: boundAt,
+        expiresAt: 0,
+      });
 
       const manager = createTestThreadBindingManager({
         accountId: "default",
@@ -1843,45 +1829,27 @@ describe("thread binding lifecycle", () => {
     process.env.OPENCLAW_STATE_DIR = stateDir;
     try {
       __testing.resetThreadBindingsForTests();
-      const bindingsPath = __testing.resolveThreadBindingsPath();
-      fs.mkdirSync(path.dirname(bindingsPath), { recursive: true });
       const now = Date.now();
-      fs.writeFileSync(
-        bindingsPath,
-        JSON.stringify(
-          {
-            version: 1,
-            bindings: {
-              "thread-1": {
-                accountId: "default",
-                channelId: "parent-1",
-                threadId: "thread-1",
-                targetKind: "subagent",
-                targetSessionKey: "agent:main:subagent:child",
-                agentId: "main",
-                boundBy: "system",
-                boundAt: now,
-                lastActivityAt: now,
-                idleTimeoutMs: 60_000,
-                maxAgeMs: 0,
-              },
-            },
-          },
-          null,
-          2,
-        ),
-        "utf-8",
-      );
+      __testing.seedThreadBindingStoreForTests("default:thread-1", {
+        accountId: "default",
+        channelId: "parent-1",
+        threadId: "thread-1",
+        targetKind: "subagent",
+        targetSessionKey: "agent:main:subagent:child",
+        agentId: "main",
+        boundBy: "system",
+        boundAt: now,
+        lastActivityAt: now,
+        idleTimeoutMs: 60_000,
+        maxAgeMs: 0,
+      });
 
       const removed = unbindThreadBindingsBySessionKey({
         targetSessionKey: "agent:main:subagent:child",
       });
       expect(removed).toHaveLength(1);
 
-      const payload = JSON.parse(fs.readFileSync(bindingsPath, "utf-8")) as {
-        bindings?: Record<string, unknown>;
-      };
-      expect(Object.keys(payload.bindings ?? {})).toStrictEqual([]);
+      expect(Object.keys(__testing.readThreadBindingStoreForTests())).toStrictEqual([]);
     } finally {
       __testing.resetThreadBindingsForTests();
       if (previousStateDir === undefined) {

@@ -3,12 +3,19 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
+import { loadSqliteSessionEntries } from "../config/sessions/session-entries.sqlite.js";
+import { loadSqliteSessionTranscriptEvents } from "../config/sessions/transcript-store.sqlite.js";
+import {
+  createCorePluginStateKeyedStore,
+  createPluginStateKeyedStore,
+  resetPluginStateStoreForTests,
+} from "../plugin-state/plugin-state-store.js";
+import { closeOpenClawAgentDatabasesForTest } from "../state/openclaw-agent-db.js";
+import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
 import {
   autoMigrateLegacyStateDir,
-  autoMigrateLegacyState,
   detectLegacyStateMigrations,
   resetAutoMigrateLegacyStateDirForTest,
-  resetAutoMigrateLegacyStateForTest,
   runLegacyStateMigrations,
 } from "./doctor-state-migrations.js";
 
@@ -24,46 +31,6 @@ vi.mock("../channels/plugins/bundled.js", async () => {
     } catch {
       return false;
     }
-  }
-
-  function resolveTelegramAccountId(cfg: OpenClawConfig): string {
-    const defaultAgentId = cfg.agents?.list?.find((agent) => agent.default)?.id ?? "main";
-    const boundAccountId = cfg.bindings?.find(
-      (binding) =>
-        binding.agentId === defaultAgentId &&
-        binding.match?.channel === "telegram" &&
-        typeof binding.match.accountId === "string",
-    )?.match.accountId;
-    return boundAccountId ?? cfg.channels?.telegram?.defaultAccount ?? "default";
-  }
-
-  function detectTelegramAllowFromMigration(params: {
-    cfg: OpenClawConfig;
-    env: NodeJS.ProcessEnv;
-  }) {
-    const root = params.env.OPENCLAW_STATE_DIR;
-    if (!root) {
-      return [];
-    }
-    const legacyPath = path.join(root, "credentials", "telegram-allowFrom.json");
-    if (!fileExists(legacyPath)) {
-      return [];
-    }
-    const targetPath = path.join(
-      root,
-      "credentials",
-      `telegram-${resolveTelegramAccountId(params.cfg)}-allowFrom.json`,
-    );
-    return fileExists(targetPath)
-      ? []
-      : [
-          {
-            kind: "copy" as const,
-            label: "Telegram pairing allowFrom",
-            sourcePath: legacyPath,
-            targetPath,
-          },
-        ];
   }
 
   function detectWhatsAppLegacyStateMigrations(params: { oauthDir: string }) {
@@ -103,8 +70,6 @@ vi.mock("../channels/plugins/bundled.js", async () => {
     ]),
     listBundledChannelLegacyStateMigrationDetectors: vi.fn(() => [
       ({ oauthDir }: { oauthDir: string }) => detectWhatsAppLegacyStateMigrations({ oauthDir }),
-      ({ cfg, env }: { cfg: OpenClawConfig; env: NodeJS.ProcessEnv }) =>
-        detectTelegramAllowFromMigration({ cfg, env }),
     ]),
     listBundledChannelSetupPluginsByFeature: vi.fn((feature: string) => {
       if (feature === "legacySessionSurfaces") {
@@ -130,31 +95,12 @@ vi.mock("../channels/plugins/bundled.js", async () => {
                 detectWhatsAppLegacyStateMigrations({ oauthDir }),
             },
           },
-          {
-            id: "telegram",
-            lifecycle: {
-              detectLegacyStateMigrations: ({
-                cfg,
-                env,
-              }: {
-                cfg: OpenClawConfig;
-                env: NodeJS.ProcessEnv;
-              }) => detectTelegramAllowFromMigration({ cfg, env }),
-            },
-          },
         ];
       }
       return [];
     }),
   };
 });
-
-vi.mock("../config/sessions.js", () => ({
-  saveSessionStore: async (storePath: string, store: Record<string, unknown>) => {
-    await fs.promises.mkdir(path.dirname(storePath), { recursive: true });
-    await fs.promises.writeFile(storePath, `${JSON.stringify(store, null, 2)}\n`, "utf-8");
-  },
-}));
 
 vi.mock("../infra/json-files.js", async () => {
   const actual =
@@ -192,34 +138,11 @@ async function makeRootWithEmptyCfg() {
   return { root, cfg };
 }
 
-function writeLegacyTelegramAllowFromStore(oauthDir: string) {
-  fs.writeFileSync(
-    path.join(oauthDir, "telegram-allowFrom.json"),
-    JSON.stringify(
-      {
-        version: 1,
-        allowFrom: ["123456"],
-      },
-      null,
-      2,
-    ) + "\n",
-    "utf-8",
-  );
-}
-
-async function runTelegramAllowFromMigration(params: { root: string; cfg: OpenClawConfig }) {
-  const oauthDir = ensureCredentialsDir(params.root);
-  writeLegacyTelegramAllowFromStore(oauthDir);
-  const detected = await detectLegacyStateMigrations({
-    cfg: params.cfg,
-    env: { OPENCLAW_STATE_DIR: params.root } as NodeJS.ProcessEnv,
-  });
-  const result = await runLegacyStateMigrations({ detected, now: () => 123 });
-  return { oauthDir, detected, result };
-}
-
 afterEach(async () => {
-  resetAutoMigrateLegacyStateForTest();
+  vi.unstubAllEnvs();
+  resetPluginStateStoreForTests();
+  closeOpenClawAgentDatabasesForTest();
+  closeOpenClawStateDatabaseForTest();
   resetAutoMigrateLegacyStateDirForTest();
   await Promise.all(
     tempRoots.map((root) => fs.promises.rm(root, { recursive: true, force: true })),
@@ -258,11 +181,12 @@ async function detectAndRunMigrations(params: {
   await runLegacyStateMigrations({ detected, now: params.now });
 }
 
-function readSessionsStore(targetDir: string) {
-  return JSON.parse(fs.readFileSync(path.join(targetDir, "sessions.json"), "utf-8")) as Record<
-    string,
-    { sessionId: string }
-  >;
+function readSessionsStore(params: { root: string; targetDir: string }) {
+  const agentId = path.basename(path.dirname(params.targetDir));
+  return loadSqliteSessionEntries({
+    agentId,
+    env: { OPENCLAW_STATE_DIR: params.root } as NodeJS.ProcessEnv,
+  }) as Record<string, { sessionId: string }>;
 }
 
 async function runAndReadSessionsStore(params: {
@@ -276,7 +200,7 @@ async function runAndReadSessionsStore(params: {
     cfg: params.cfg,
     now: params.now,
   });
-  return readSessionsStore(params.targetDir);
+  return readSessionsStore({ root: params.root, targetDir: params.targetDir });
 }
 
 type StateDirMigrationResult = Awaited<ReturnType<typeof autoMigrateLegacyStateDir>>;
@@ -309,21 +233,6 @@ async function runFreshStateDirMigration(root: string, env = {} as NodeJS.Proces
   return runStateDirMigration(root, env);
 }
 
-async function runAutoMigrateLegacyStateWithLog(params: {
-  root: string;
-  cfg: OpenClawConfig;
-  now?: () => number;
-}) {
-  const log = { info: vi.fn(), warn: vi.fn() };
-  const result = await autoMigrateLegacyState({
-    cfg: params.cfg,
-    env: { OPENCLAW_STATE_DIR: params.root } as NodeJS.ProcessEnv,
-    log,
-    now: params.now,
-  });
-  return { result, log };
-}
-
 function expectTargetAlreadyExistsWarning(result: StateDirMigrationResult, targetDir: string) {
   expect(result.migrated).toBe(false);
   expect(result.warnings).toEqual([
@@ -352,6 +261,344 @@ function ensureCredentialsDir(root: string) {
 }
 
 describe("doctor legacy state migrations", () => {
+  it("migrates legacy config audit JSONL into SQLite plugin state", async () => {
+    const root = await makeTempRoot();
+    const cfg: OpenClawConfig = {};
+    vi.stubEnv("OPENCLAW_STATE_DIR", root);
+    const auditDir = path.join(root, "logs");
+    fs.mkdirSync(auditDir, { recursive: true });
+    const sourcePath = path.join(auditDir, "config-audit.jsonl");
+    fs.writeFileSync(
+      sourcePath,
+      `${JSON.stringify({
+        ts: "2026-05-01T12:00:00.000Z",
+        source: "config-io",
+        event: "config.write",
+        result: "rename",
+        configPath: "/tmp/openclaw.json",
+        nextHash: "next-hash",
+      })}\n`,
+      "utf-8",
+    );
+
+    const detected = await detectLegacyStateMigrations({
+      cfg,
+      env: { OPENCLAW_STATE_DIR: root } as NodeJS.ProcessEnv,
+    });
+    expect(detected.channelPlans.plans.some((plan) => plan.label === "Config audit log")).toBe(
+      true,
+    );
+
+    const result = await runLegacyStateMigrations({
+      detected,
+      now: () => 123,
+    });
+    const auditStore = createCorePluginStateKeyedStore<Record<string, unknown>>({
+      ownerId: "core:config",
+      namespace: "audit",
+      maxEntries: 50_000,
+    });
+
+    expect(result.changes.join("\n")).toContain(
+      "Imported 1 config audit record(s) into SQLite plugin state",
+    );
+    await expect(auditStore.entries()).resolves.toEqual([
+      expect.objectContaining({
+        value: expect.objectContaining({
+          event: "config.write",
+          result: "rename",
+          configPath: "/tmp/openclaw.json",
+          nextHash: "next-hash",
+        }),
+      }),
+    ]);
+    expect(fs.existsSync(sourcePath)).toBe(false);
+  });
+
+  it("migrates legacy file-transfer audit JSONL into SQLite plugin state", async () => {
+    const root = await makeTempRoot();
+    const cfg: OpenClawConfig = {};
+    vi.stubEnv("OPENCLAW_STATE_DIR", root);
+    const auditDir = path.join(root, "audit");
+    fs.mkdirSync(auditDir, { recursive: true });
+    const sourcePath = path.join(auditDir, "file-transfer.jsonl");
+    fs.writeFileSync(
+      sourcePath,
+      `${JSON.stringify({
+        timestamp: "2026-05-01T12:00:00.000Z",
+        op: "file.fetch",
+        nodeId: "node-1",
+        requestedPath: "/tmp/input.txt",
+        canonicalPath: "/private/tmp/input.txt",
+        decision: "allowed",
+        sizeBytes: 42,
+        sha256: "abc123",
+      })}\n`,
+      "utf-8",
+    );
+
+    const detected = await detectLegacyStateMigrations({
+      cfg,
+      env: { OPENCLAW_STATE_DIR: root } as NodeJS.ProcessEnv,
+    });
+    expect(
+      detected.channelPlans.plans.some((plan) => plan.label === "File transfer audit log"),
+    ).toBe(true);
+
+    const result = await runLegacyStateMigrations({
+      detected,
+      now: () => 123,
+    });
+    const auditStore = createPluginStateKeyedStore<Record<string, unknown>>("file-transfer", {
+      namespace: "audit",
+      maxEntries: 50_000,
+    });
+
+    expect(result.changes.join("\n")).toContain(
+      "Imported 1 file-transfer audit record(s) into SQLite plugin state",
+    );
+    await expect(auditStore.entries()).resolves.toEqual([
+      expect.objectContaining({
+        value: expect.objectContaining({
+          op: "file.fetch",
+          nodeId: "node-1",
+          requestedPath: "/tmp/input.txt",
+          decision: "allowed",
+          sizeBytes: 42,
+          sha256: "abc123",
+        }),
+      }),
+    ]);
+    expect(fs.existsSync(sourcePath)).toBe(false);
+  });
+
+  it("migrates legacy Crestodian audit JSONL into SQLite plugin state", async () => {
+    const root = await makeTempRoot();
+    const cfg: OpenClawConfig = {};
+    vi.stubEnv("OPENCLAW_STATE_DIR", root);
+    const auditDir = path.join(root, "audit");
+    fs.mkdirSync(auditDir, { recursive: true });
+    const sourcePath = path.join(auditDir, "crestodian.jsonl");
+    fs.writeFileSync(
+      sourcePath,
+      `${JSON.stringify({
+        timestamp: "2026-05-01T12:00:00.000Z",
+        operation: "config.set",
+        summary: "Set config gateway.port",
+        configPath: "/tmp/openclaw.json",
+        details: { path: "gateway.port" },
+      })}\n`,
+      "utf-8",
+    );
+
+    const detected = await detectLegacyStateMigrations({
+      cfg,
+      env: { OPENCLAW_STATE_DIR: root } as NodeJS.ProcessEnv,
+    });
+    expect(detected.channelPlans.plans.some((plan) => plan.label === "Crestodian audit log")).toBe(
+      true,
+    );
+
+    const result = await runLegacyStateMigrations({
+      detected,
+      now: () => 123,
+    });
+    const auditStore = createCorePluginStateKeyedStore<Record<string, unknown>>({
+      ownerId: "core:crestodian",
+      namespace: "audit",
+      maxEntries: 50_000,
+    });
+
+    expect(result.changes.join("\n")).toContain(
+      "Imported 1 Crestodian audit record(s) into SQLite plugin state",
+    );
+    await expect(auditStore.entries()).resolves.toEqual([
+      expect.objectContaining({
+        value: expect.objectContaining({
+          operation: "config.set",
+          summary: "Set config gateway.port",
+          details: { path: "gateway.port" },
+        }),
+      }),
+    ]);
+    expect(fs.existsSync(sourcePath)).toBe(false);
+  });
+
+  it("migrates legacy Phone Control arm state into SQLite plugin state", async () => {
+    const root = await makeTempRoot();
+    const cfg: OpenClawConfig = {};
+    vi.stubEnv("OPENCLAW_STATE_DIR", root);
+    const stateDir = path.join(root, "plugins", "phone-control");
+    fs.mkdirSync(stateDir, { recursive: true });
+    const sourcePath = path.join(stateDir, "armed.json");
+    fs.writeFileSync(
+      sourcePath,
+      `${JSON.stringify({
+        version: 2,
+        armedAtMs: 1_774_000_000_000,
+        expiresAtMs: 1_774_000_600_000,
+        group: "writes",
+        armedCommands: ["sms.send"],
+        addedToAllow: ["sms.send"],
+        removedFromDeny: ["sms.send"],
+      })}\n`,
+      "utf-8",
+    );
+
+    const detected = await detectLegacyStateMigrations({
+      cfg,
+      env: { OPENCLAW_STATE_DIR: root } as NodeJS.ProcessEnv,
+    });
+    expect(
+      detected.channelPlans.plans.some((plan) => plan.label === "Phone Control arm state"),
+    ).toBe(true);
+
+    const result = await runLegacyStateMigrations({
+      detected,
+      now: () => 123,
+    });
+    const armStore = createPluginStateKeyedStore<Record<string, unknown>>("phone-control", {
+      namespace: "arm-state",
+      maxEntries: 4,
+    });
+
+    expect(result.changes.join("\n")).toContain(
+      "Imported Phone Control arm state into SQLite plugin state",
+    );
+    await expect(armStore.lookup("current")).resolves.toMatchObject({
+      group: "writes",
+      armedCommands: ["sms.send"],
+      addedToAllow: ["sms.send"],
+      removedFromDeny: ["sms.send"],
+    });
+    expect(fs.existsSync(sourcePath)).toBe(false);
+  });
+
+  it("migrates legacy ClawHub skill tracking into SQLite plugin state", async () => {
+    const root = await makeTempRoot();
+    const workspaceDir = path.join(root, "workspace");
+    const cfg: OpenClawConfig = {
+      agents: {
+        list: [{ id: "main", workspace: workspaceDir }],
+      },
+    };
+    vi.stubEnv("OPENCLAW_STATE_DIR", root);
+    const slug = "agentreceipt";
+    const lockPath = path.join(workspaceDir, ".clawhub", "lock.json");
+    const originPath = path.join(workspaceDir, "skills", slug, ".clawhub", "origin.json");
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    fs.mkdirSync(path.dirname(originPath), { recursive: true });
+    fs.writeFileSync(
+      lockPath,
+      `${JSON.stringify({
+        version: 1,
+        skills: {
+          [slug]: {
+            version: "0.9.0",
+            installedAt: 123,
+          },
+        },
+      })}\n`,
+      "utf-8",
+    );
+    fs.writeFileSync(
+      originPath,
+      `${JSON.stringify({
+        version: 1,
+        registry: "https://legacy.clawhub.ai",
+        slug,
+        installedVersion: "0.9.0",
+        installedAt: 123,
+      })}\n`,
+      "utf-8",
+    );
+
+    const detected = await detectLegacyStateMigrations({
+      cfg,
+      env: { OPENCLAW_STATE_DIR: root } as NodeJS.ProcessEnv,
+    });
+    expect(
+      detected.channelPlans.plans.some((plan) => plan.label === "ClawHub skill install tracking"),
+    ).toBe(true);
+
+    const result = await runLegacyStateMigrations({
+      detected,
+      now: () => 123,
+    });
+    const installStore = createCorePluginStateKeyedStore<Record<string, unknown>>({
+      ownerId: "core:clawhub-skills",
+      namespace: "skill-installs",
+      maxEntries: 10_000,
+    });
+
+    expect(result.changes.join("\n")).toContain(
+      "Imported 1 ClawHub skill install record(s) into SQLite plugin state",
+    );
+    await expect(installStore.entries()).resolves.toEqual([
+      expect.objectContaining({
+        value: expect.objectContaining({
+          registry: "https://legacy.clawhub.ai",
+          slug,
+          installedVersion: "0.9.0",
+          workspaceDir: path.resolve(workspaceDir),
+          targetDir: path.join(workspaceDir, "skills", slug),
+        }),
+      }),
+    ]);
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(originPath)).toBe(false);
+  });
+
+  it("migrates legacy Crestodian rescue pending approvals into SQLite plugin state", async () => {
+    const root = await makeTempRoot();
+    const cfg: OpenClawConfig = {};
+    vi.stubEnv("OPENCLAW_STATE_DIR", root);
+    const pendingDir = path.join(root, "crestodian", "rescue-pending");
+    fs.mkdirSync(pendingDir, { recursive: true });
+    const sourcePath = path.join(pendingDir, "abc123.json");
+    fs.writeFileSync(
+      sourcePath,
+      `${JSON.stringify({
+        id: "pending-1",
+        createdAt: "2026-05-01T12:00:00.000Z",
+        expiresAt: "2026-05-01T12:10:00.000Z",
+        operation: { kind: "gateway-restart" },
+        auditDetails: { rescue: true, channel: "whatsapp" },
+      })}\n`,
+      "utf-8",
+    );
+
+    const detected = await detectLegacyStateMigrations({
+      cfg,
+      env: { OPENCLAW_STATE_DIR: root } as NodeJS.ProcessEnv,
+    });
+    expect(
+      detected.channelPlans.plans.some(
+        (plan) => plan.label === "Crestodian rescue pending approvals",
+      ),
+    ).toBe(true);
+
+    const result = await runLegacyStateMigrations({
+      detected,
+      now: () => 123,
+    });
+    const pendingStore = createCorePluginStateKeyedStore<Record<string, unknown>>({
+      ownerId: "core:crestodian",
+      namespace: "rescue-pending",
+      maxEntries: 10_000,
+    });
+
+    expect(result.changes.join("\n")).toContain(
+      "Imported 1 Crestodian rescue pending approval(s) into SQLite plugin state",
+    );
+    await expect(pendingStore.lookup("abc123")).resolves.toMatchObject({
+      id: "pending-1",
+      operation: { kind: "gateway-restart" },
+      auditDetails: { rescue: true, channel: "whatsapp" },
+    });
+    expect(fs.existsSync(sourcePath)).toBe(false);
+  });
+
   it("migrates legacy sessions into agents/<id>/sessions", async () => {
     const root = await makeTempRoot();
     const cfg: OpenClawConfig = {};
@@ -365,8 +612,20 @@ describe("doctor legacy state migrations", () => {
         "subagent:xyz": { sessionId: "e", updatedAt: 50 },
       },
       transcripts: {
-        "a.jsonl": "a",
-        "b.jsonl": "b",
+        "a.jsonl": `${JSON.stringify({
+          type: "session",
+          version: 3,
+          id: "a",
+          timestamp: "2026-04-25T00:00:00Z",
+          cwd: root,
+        })}\n`,
+        "b.jsonl": `${JSON.stringify({
+          type: "session",
+          version: 3,
+          id: "b",
+          timestamp: "2026-04-25T00:00:00Z",
+          cwd: root,
+        })}\n`,
       },
     });
 
@@ -381,13 +640,12 @@ describe("doctor legacy state migrations", () => {
 
     expect(result.warnings).toStrictEqual([]);
     const targetDir = path.join(root, "agents", "main", "sessions");
-    expect(fs.existsSync(path.join(targetDir, "a.jsonl"))).toBe(true);
-    expect(fs.existsSync(path.join(targetDir, "b.jsonl"))).toBe(true);
+    expect(fs.existsSync(path.join(targetDir, "a.jsonl"))).toBe(false);
+    expect(fs.existsSync(path.join(targetDir, "b.jsonl"))).toBe(false);
     expect(fs.existsSync(path.join(legacySessionsDir, "a.jsonl"))).toBe(false);
 
-    const store = JSON.parse(
-      fs.readFileSync(path.join(targetDir, "sessions.json"), "utf-8"),
-    ) as Record<string, { sessionId: string }>;
+    expect(fs.existsSync(path.join(targetDir, "sessions.json"))).toBe(false);
+    const store = readSessionsStore({ root, targetDir });
     expect(store["agent:main:main"]?.sessionId).toBe("b");
     expect(store["agent:main:+1555"]?.sessionId).toBe("a");
     expect(store["agent:main:+1666"]?.sessionId).toBe("b");
@@ -396,6 +654,20 @@ describe("doctor legacy state migrations", () => {
     expect(store["agent:main:slack:channel:c123"]?.sessionId).toBe("c");
     expect(store["agent:main:unknown:group:abc"]?.sessionId).toBe("d");
     expect(store["agent:main:subagent:xyz"]?.sessionId).toBe("e");
+    expect(
+      loadSqliteSessionTranscriptEvents({
+        agentId: "main",
+        sessionId: "a",
+        env: { OPENCLAW_STATE_DIR: root } as NodeJS.ProcessEnv,
+      }),
+    ).toHaveLength(1);
+    expect(
+      loadSqliteSessionTranscriptEvents({
+        agentId: "main",
+        sessionId: "b",
+        env: { OPENCLAW_STATE_DIR: root } as NodeJS.ProcessEnv,
+      }),
+    ).toHaveLength(1);
   });
 
   it("keeps shipped WhatsApp legacy group keys channel-qualified during migration", async () => {
@@ -440,45 +712,6 @@ describe("doctor legacy state migrations", () => {
     expect(fs.existsSync(path.join(backupDir, "foo.txt"))).toBe(true);
   });
 
-  it("auto-migrates legacy agent dir on startup", async () => {
-    const { root, cfg } = await makeRootWithEmptyCfg();
-    writeLegacyAgentFiles(root, { "auth.json": "{}" });
-
-    const { result, log } = await runAutoMigrateLegacyStateWithLog({ root, cfg });
-
-    const targetAgentDir = path.join(root, "agents", "main", "agent");
-    expect(fs.existsSync(path.join(targetAgentDir, "auth.json"))).toBe(true);
-    expect(result.migrated).toBe(true);
-    expect(log.info).toHaveBeenCalled();
-  });
-
-  it("auto-migrates legacy sessions on startup", async () => {
-    const { root, cfg } = await makeRootWithEmptyCfg();
-    const legacySessionsDir = writeLegacySessionsFixture({
-      root,
-      sessions: {
-        "+1555": { sessionId: "a", updatedAt: 10 },
-      },
-      transcripts: {
-        "a.jsonl": "a",
-      },
-    });
-
-    const { result, log } = await runAutoMigrateLegacyStateWithLog({
-      root,
-      cfg,
-      now: () => 123,
-    });
-
-    expect(result.migrated).toBe(true);
-    expect(log.info).toHaveBeenCalled();
-
-    const targetDir = path.join(root, "agents", "main", "sessions");
-    expect(fs.existsSync(path.join(targetDir, "a.jsonl"))).toBe(true);
-    expect(fs.existsSync(path.join(legacySessionsDir, "a.jsonl"))).toBe(false);
-    expect(fs.existsSync(path.join(targetDir, "sessions.json"))).toBe(true);
-  });
-
   it("migrates legacy WhatsApp auth files without touching oauth.json", async () => {
     const { root, cfg } = await makeRootWithEmptyCfg();
     const oauthDir = ensureCredentialsDir(root);
@@ -493,91 +726,6 @@ describe("doctor legacy state migrations", () => {
     expect(fs.existsSync(path.join(target, "session-abc.json"))).toBe(true);
     expect(fs.existsSync(path.join(oauthDir, "oauth.json"))).toBe(true);
     expect(fs.existsSync(path.join(oauthDir, "creds.json"))).toBe(false);
-  });
-
-  it("migrates legacy Telegram pairing allowFrom store to account-scoped default file", async () => {
-    const { root, cfg } = await makeRootWithEmptyCfg();
-    const { oauthDir, detected, result } = await runTelegramAllowFromMigration({ root, cfg });
-    expect(detected.channelPlans.hasLegacy).toBe(true);
-    expect(detected.channelPlans.plans.map((plan) => path.basename(plan.targetPath))).toEqual([
-      "telegram-default-allowFrom.json",
-    ]);
-    expect(result.warnings).toStrictEqual([]);
-
-    const target = path.join(oauthDir, "telegram-default-allowFrom.json");
-    expect(fs.existsSync(target)).toBe(true);
-    expect(JSON.parse(fs.readFileSync(target, "utf-8"))).toEqual({
-      version: 1,
-      allowFrom: ["123456"],
-    });
-  });
-
-  it("does not fan out legacy Telegram pairing allowFrom store to configured named accounts", async () => {
-    const root = await makeTempRoot();
-    const cfg: OpenClawConfig = {
-      channels: {
-        telegram: {
-          defaultAccount: "bot2",
-          accounts: {
-            bot1: {},
-            bot2: {},
-          },
-        },
-      },
-    };
-    const { oauthDir, detected, result } = await runTelegramAllowFromMigration({ root, cfg });
-    expect(detected.channelPlans.hasLegacy).toBe(true);
-    expect(detected.channelPlans.plans.map((plan) => path.basename(plan.targetPath))).toEqual([
-      "telegram-bot2-allowFrom.json",
-    ]);
-    expect(result.warnings).toStrictEqual([]);
-
-    const bot1Target = path.join(oauthDir, "telegram-bot1-allowFrom.json");
-    const bot2Target = path.join(oauthDir, "telegram-bot2-allowFrom.json");
-    const defaultTarget = path.join(oauthDir, "telegram-default-allowFrom.json");
-    expect(fs.existsSync(bot1Target)).toBe(false);
-    expect(fs.existsSync(bot2Target)).toBe(true);
-    expect(fs.existsSync(defaultTarget)).toBe(false);
-    expect(JSON.parse(fs.readFileSync(bot2Target, "utf-8"))).toEqual({
-      version: 1,
-      allowFrom: ["123456"],
-    });
-  });
-
-  it("migrates legacy Telegram pairing allowFrom store to the default agent bound account", async () => {
-    const root = await makeTempRoot();
-    const cfg: OpenClawConfig = {
-      agents: {
-        list: [{ id: "ops", default: true }],
-      },
-      bindings: [{ agentId: "ops", match: { channel: "telegram", accountId: "alerts" } }],
-      channels: {
-        telegram: {
-          accounts: {
-            alerts: {},
-            backup: {},
-          },
-        },
-      },
-    };
-
-    const { oauthDir, detected, result } = await runTelegramAllowFromMigration({ root, cfg });
-    expect(detected.channelPlans.hasLegacy).toBe(true);
-    expect(detected.channelPlans.plans.map((plan) => path.basename(plan.targetPath))).toEqual([
-      "telegram-alerts-allowFrom.json",
-    ]);
-    expect(result.warnings).toStrictEqual([]);
-
-    const alertsTarget = path.join(oauthDir, "telegram-alerts-allowFrom.json");
-    const backupTarget = path.join(oauthDir, "telegram-backup-allowFrom.json");
-    const defaultTarget = path.join(oauthDir, "telegram-default-allowFrom.json");
-    expect(fs.existsSync(alertsTarget)).toBe(true);
-    expect(fs.existsSync(backupTarget)).toBe(false);
-    expect(fs.existsSync(defaultTarget)).toBe(false);
-    expect(JSON.parse(fs.readFileSync(alertsTarget, "utf-8"))).toEqual({
-      version: 1,
-      allowFrom: ["123456"],
-    });
   });
 
   it("no-ops when nothing detected", async () => {
@@ -688,24 +836,6 @@ describe("doctor legacy state migrations", () => {
     });
     expect(store["agent:main:slack:channel:c123"]?.sessionId).toBe("legacy");
     expect(store["agent:main:slack:channel:C123"]).toBeUndefined();
-  });
-
-  it("auto-migrates when only target sessions contain legacy keys", async () => {
-    const { root, cfg } = await makeRootWithEmptyCfg();
-    const targetDir = path.join(root, "agents", "main", "sessions");
-    writeJson5(path.join(targetDir, "sessions.json"), {
-      main: { sessionId: "legacy", updatedAt: 10 },
-    });
-
-    const { result, log } = await runAutoMigrateLegacyStateWithLog({ root, cfg });
-
-    const store = JSON.parse(
-      fs.readFileSync(path.join(targetDir, "sessions.json"), "utf-8"),
-    ) as Record<string, { sessionId: string }>;
-    expect(result.migrated).toBe(true);
-    expect(log.info).toHaveBeenCalled();
-    expect(store["main"]).toBeUndefined();
-    expect(store["agent:main:main"]?.sessionId).toBe("legacy");
   });
 
   it("does nothing when no legacy state dir exists", async () => {

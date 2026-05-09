@@ -4,7 +4,7 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { openMemoryDatabaseAtPath } from "./manager-db.js";
+import { MEMORY_SQLITE_BUSY_TIMEOUT_MS, openMemoryDatabaseAtPath } from "./manager-db.js";
 import {
   _createMemorySyncControlConfigForTests,
   enqueueMemoryTargetedSessionSync,
@@ -14,7 +14,7 @@ import {
 
 type ReadonlyRecoveryHarness = MemoryReadonlyRecoveryState & {
   syncing: Promise<void> | null;
-  queuedSessionFiles: Set<string>;
+  queuedSessionTranscripts: Set<string>;
   queuedSessionSync: Promise<void> | null;
   vectorDegradedWriteWarningShown: boolean;
   ensureProviderInitialized: ReturnType<typeof vi.fn>;
@@ -32,11 +32,11 @@ describe("memory manager readonly recovery", () => {
   let indexPath = "";
 
   function createQueuedSyncHarness(syncing: Promise<void>) {
-    const queuedSessionFiles = new Set<string>();
+    const queuedSessionTranscripts = new Set<string>();
     let queuedSessionSync: Promise<void> | null = null;
     const sync = vi.fn(async () => {});
     return {
-      queuedSessionFiles,
+      queuedSessionTranscripts,
       get queuedSessionSync() {
         return queuedSessionSync;
       },
@@ -44,7 +44,7 @@ describe("memory manager readonly recovery", () => {
       state: {
         isClosed: () => false,
         getSyncing: () => syncing,
-        getQueuedSessionFiles: () => queuedSessionFiles,
+        getQueuedSessionTranscripts: () => queuedSessionTranscripts,
         getQueuedSessionSync: () => queuedSessionSync,
         setQueuedSessionSync: (value: Promise<void> | null) => {
           queuedSessionSync = value;
@@ -66,7 +66,7 @@ describe("memory manager readonly recovery", () => {
     const harness: ReadonlyRecoveryHarness = {
       closed: false,
       syncing: null,
-      queuedSessionFiles: new Set<string>(),
+      queuedSessionTranscripts: new Set<string>(),
       queuedSessionSync: null,
       db: initialDb,
       vector: {
@@ -102,7 +102,11 @@ describe("memory manager readonly recovery", () => {
 
   async function runSyncWithReadonlyRecovery(
     harness: ReadonlyRecoveryHarness,
-    params?: { reason?: string; force?: boolean; sessionFiles?: string[] },
+    params?: {
+      reason?: string;
+      force?: boolean;
+      sessionTranscriptScopes?: Array<{ agentId: string; sessionId: string }>;
+    },
   ) {
     return await runMemorySyncWithReadonlyRecovery(harness, params);
   }
@@ -219,11 +223,11 @@ describe("memory manager readonly recovery", () => {
       | { busy_timeout?: number; timeout?: number }
       | undefined;
     const busyTimeout = row?.busy_timeout ?? row?.timeout;
-    expect(busyTimeout).toBe(5000);
+    expect(busyTimeout).toBe(MEMORY_SQLITE_BUSY_TIMEOUT_MS);
     db.close();
   });
 
-  it("queues targeted session files behind an in-flight sync", async () => {
+  it("queues targeted session transcripts behind an in-flight sync", async () => {
     let releaseSync = () => {};
     const pendingSync = new Promise<void>((resolve) => {
       releaseSync = () => resolve();
@@ -231,9 +235,9 @@ describe("memory manager readonly recovery", () => {
     const harness = createQueuedSyncHarness(pendingSync);
 
     const queued = enqueueMemoryTargetedSessionSync(harness.state, [
-      "  /tmp/first.jsonl ",
-      "",
-      "/tmp/second.jsonl",
+      { agentId: "main", sessionId: "first" },
+      { agentId: "", sessionId: "" },
+      { agentId: "main", sessionId: "second" },
     ]);
 
     expect(harness.sync).not.toHaveBeenCalled();
@@ -243,8 +247,11 @@ describe("memory manager readonly recovery", () => {
 
     expect(harness.sync).toHaveBeenCalledTimes(1);
     expect(harness.sync).toHaveBeenCalledWith({
-      reason: "queued-session-files",
-      sessionFiles: ["/tmp/first.jsonl", "/tmp/second.jsonl"],
+      reason: "queued-session-transcripts",
+      sessionTranscriptScopes: [
+        { agentId: "main", sessionId: "first" },
+        { agentId: "main", sessionId: "second" },
+      ],
     });
     expect(harness.queuedSessionSync).toBeNull();
   });
@@ -257,12 +264,12 @@ describe("memory manager readonly recovery", () => {
     const harness = createQueuedSyncHarness(pendingSync);
 
     const first = enqueueMemoryTargetedSessionSync(harness.state, [
-      "/tmp/first.jsonl",
-      "/tmp/second.jsonl",
+      { agentId: "main", sessionId: "first" },
+      { agentId: "main", sessionId: "second" },
     ]);
     const second = enqueueMemoryTargetedSessionSync(harness.state, [
-      "/tmp/second.jsonl",
-      "/tmp/third.jsonl",
+      { agentId: "main", sessionId: "second" },
+      { agentId: "main", sessionId: "third" },
     ]);
 
     expect(first).toBe(second);
@@ -272,19 +279,26 @@ describe("memory manager readonly recovery", () => {
 
     expect(harness.sync).toHaveBeenCalledTimes(1);
     expect(harness.sync).toHaveBeenCalledWith({
-      reason: "queued-session-files",
-      sessionFiles: ["/tmp/first.jsonl", "/tmp/second.jsonl", "/tmp/third.jsonl"],
+      reason: "queued-session-transcripts",
+      sessionTranscriptScopes: [
+        { agentId: "main", sessionId: "first" },
+        { agentId: "main", sessionId: "second" },
+        { agentId: "main", sessionId: "third" },
+      ],
     });
   });
 
-  it("falls back to the active sync when no usable session files were queued", async () => {
+  it("falls back to the active sync when no usable session transcripts were queued", async () => {
     let releaseSync = () => {};
     const pendingSync = new Promise<void>((resolve) => {
       releaseSync = () => resolve();
     });
     const harness = createQueuedSyncHarness(pendingSync);
 
-    const queued = enqueueMemoryTargetedSessionSync(harness.state, ["", "   "]);
+    const queued = enqueueMemoryTargetedSessionSync(harness.state, [
+      { agentId: "", sessionId: "" },
+      { agentId: "   ", sessionId: "   " },
+    ]);
 
     expect(queued).toBe(pendingSync);
     releaseSync();

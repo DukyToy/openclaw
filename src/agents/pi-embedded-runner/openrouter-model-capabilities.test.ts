@@ -1,8 +1,11 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { importFreshModule } from "openclaw/plugin-sdk/test-fixtures";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { importLegacyOpenRouterModelCapabilitiesCacheToSqlite } from "../../commands/doctor/legacy/openrouter-model-capabilities.js";
+import { closeOpenClawStateDatabaseForTest } from "../../state/openclaw-state-db.js";
+import { writeOpenClawStateKvJson } from "../../state/openclaw-state-kv.js";
 
 async function withOpenRouterStateDir(run: (stateDir: string) => Promise<void>) {
   const stateDir = mkdtempSync(join(tmpdir(), "openclaw-openrouter-capabilities-"));
@@ -20,6 +23,7 @@ async function withOpenRouterStateDir(run: (stateDir: string) => Promise<void>) 
   try {
     await run(stateDir);
   } finally {
+    closeOpenClawStateDatabaseForTest();
     rmSync(stateDir, { recursive: true, force: true });
   }
 }
@@ -33,8 +37,100 @@ async function importOpenRouterModelCapabilities(scope: string) {
 
 describe("openrouter-model-capabilities", () => {
   afterEach(() => {
+    closeOpenClawStateDatabaseForTest();
     vi.unstubAllGlobals();
     delete process.env.OPENCLAW_STATE_DIR;
+  });
+
+  it("loads persisted model capabilities from SQLite without the JSON cache file", async () => {
+    await withOpenRouterStateDir(async (stateDir) => {
+      writeOpenClawStateKvJson(
+        "openrouter_model_capabilities",
+        "models",
+        {
+          models: {
+            "acme/sqlite-cached": {
+              name: "SQLite Cached",
+              input: ["text", "image"],
+              reasoning: true,
+              contextWindow: 222_000,
+              maxTokens: 33_000,
+              cost: {
+                input: 1,
+                output: 2,
+                cacheRead: 3,
+                cacheWrite: 4,
+              },
+            },
+          },
+        },
+        { env: { ...process.env, OPENCLAW_STATE_DIR: stateDir } },
+      );
+      const fetchSpy = vi.fn(async () => {
+        throw new Error("unexpected OpenRouter fetch");
+      });
+      vi.stubGlobal("fetch", fetchSpy);
+
+      const module = await importOpenRouterModelCapabilities("sqlite-cache");
+      await module.loadOpenRouterModelCapabilities("acme/sqlite-cached");
+
+      expect(module.getOpenRouterModelCapabilities("acme/sqlite-cached")).toMatchObject({
+        input: ["text", "image"],
+        reasoning: true,
+        contextWindow: 222_000,
+        maxTokens: 33_000,
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  it("imports legacy JSON cache into SQLite through the doctor migration helper", async () => {
+    await withOpenRouterStateDir(async (stateDir) => {
+      const cachePath = join(stateDir, "cache", "openrouter-models.json");
+      mkdirSync(join(stateDir, "cache"), { recursive: true });
+      writeFileSync(
+        cachePath,
+        JSON.stringify({
+          models: {
+            "acme/legacy-json": {
+              name: "Legacy JSON",
+              input: ["text"],
+              reasoning: false,
+              contextWindow: 111_000,
+              maxTokens: 22_000,
+              cost: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+              },
+            },
+          },
+        }),
+      );
+      const fetchSpy = vi.fn(async () => {
+        throw new Error("unexpected OpenRouter fetch");
+      });
+      vi.stubGlobal("fetch", fetchSpy);
+
+      const module = await importOpenRouterModelCapabilities("legacy-json-cache");
+      await module.loadOpenRouterModelCapabilities("acme/legacy-json");
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      expect(importLegacyOpenRouterModelCapabilitiesCacheToSqlite()).toEqual({
+        imported: true,
+        models: 1,
+      });
+      const migratedModule = await importOpenRouterModelCapabilities("legacy-json-cache-migrated");
+      await migratedModule.loadOpenRouterModelCapabilities("acme/legacy-json");
+
+      expect(migratedModule.getOpenRouterModelCapabilities("acme/legacy-json")).toMatchObject({
+        name: "Legacy JSON",
+        contextWindow: 111_000,
+        maxTokens: 22_000,
+      });
+      expect(existsSync(cachePath)).toBe(false);
+    });
   });
 
   it("uses top-level OpenRouter max token fields when top_provider is absent", async () => {

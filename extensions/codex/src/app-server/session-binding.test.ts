@@ -1,16 +1,18 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { writeOpenClawStateKvJson } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   clearCodexAppServerBinding,
   readCodexAppServerBinding,
-  resolveCodexAppServerBindingPath,
   writeCodexAppServerBinding,
   type CodexAppServerAuthProfileLookup,
 } from "./session-binding.js";
 
+const CODEX_APP_SERVER_BINDING_KV_SCOPE = "codex_app_server_thread_bindings";
 let tempDir: string;
+let previousStateDir: string | undefined;
 
 const nativeAuthLookup: Pick<CodexAppServerAuthProfileLookup, "authProfileStore"> = {
   authProfileStore: {
@@ -30,39 +32,47 @@ const nativeAuthLookup: Pick<CodexAppServerAuthProfileLookup, "authProfileStore"
 describe("codex app-server session binding", () => {
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-binding-"));
+    previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = tempDir;
   });
 
   afterEach(async () => {
+    if (previousStateDir === undefined) {
+      delete process.env.OPENCLAW_STATE_DIR;
+    } else {
+      process.env.OPENCLAW_STATE_DIR = previousStateDir;
+    }
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
-  it("round-trips the thread binding beside the PI session file", async () => {
-    const sessionFile = path.join(tempDir, "session.json");
-    await writeCodexAppServerBinding(sessionFile, {
-      threadId: "thread-123",
-      cwd: tempDir,
-      model: "gpt-5.4-codex",
-      modelProvider: "openai",
-      dynamicToolsFingerprint: "tools-v1",
-    });
+  it("round-trips the thread binding through SQLite", async () => {
+    const sessionId = "session-1";
+    await writeCodexAppServerBinding(
+      { sessionId },
+      {
+        threadId: "thread-123",
+        cwd: tempDir,
+        model: "gpt-5.4-codex",
+        modelProvider: "openai",
+        dynamicToolsFingerprint: "tools-v1",
+      },
+    );
 
-    const binding = await readCodexAppServerBinding(sessionFile);
+    const binding = await readCodexAppServerBinding({ sessionId });
 
     expect(binding).toMatchObject({
       schemaVersion: 1,
       threadId: "thread-123",
-      sessionFile,
+      sessionId,
       cwd: tempDir,
       model: "gpt-5.4-codex",
       modelProvider: "openai",
       dynamicToolsFingerprint: "tools-v1",
     });
-    const bindingStat = await fs.stat(resolveCodexAppServerBindingPath(sessionFile));
-    expect(bindingStat.isFile()).toBe(true);
   });
 
   it("round-trips plugin app policy context with app ids as record keys", async () => {
-    const sessionFile = path.join(tempDir, "session.json");
+    const sessionId = "session";
     const pluginAppPolicyContext = {
       fingerprint: "plugin-policy-1",
       apps: {
@@ -78,56 +88,76 @@ describe("codex app-server session binding", () => {
         "google-calendar": ["google-calendar-app"],
       },
     };
-    await writeCodexAppServerBinding(sessionFile, {
+    await writeCodexAppServerBinding(sessionId, {
       threadId: "thread-123",
       cwd: tempDir,
       pluginAppPolicyContext,
     });
 
-    const binding = await readCodexAppServerBinding(sessionFile);
+    const binding = await readCodexAppServerBinding(sessionId);
 
     expect(binding?.pluginAppPolicyContext).toEqual(pluginAppPolicyContext);
   });
 
   it("rejects old plugin app policy entries that duplicate the app id", async () => {
-    const sessionFile = path.join(tempDir, "session.json");
-    await fs.writeFile(
-      resolveCodexAppServerBindingPath(sessionFile),
-      `${JSON.stringify({
-        schemaVersion: 1,
-        threadId: "thread-123",
-        sessionFile,
-        cwd: tempDir,
-        pluginAppPolicyContext: {
-          fingerprint: "plugin-policy-1",
-          apps: {
-            "google-calendar-app": {
-              appId: "google-calendar-app",
-              configKey: "google-calendar",
-              marketplaceName: "openai-curated",
-              pluginName: "google-calendar",
-              allowDestructiveActions: true,
-              mcpServerNames: ["google-calendar"],
-            },
-          },
-          pluginAppIds: {
-            "google-calendar": ["google-calendar-app"],
+    const sessionId = "session";
+    writeOpenClawStateKvJson(CODEX_APP_SERVER_BINDING_KV_SCOPE, sessionId, {
+      schemaVersion: 1,
+      threadId: "thread-123",
+      sessionId,
+      cwd: tempDir,
+      pluginAppPolicyContext: {
+        fingerprint: "plugin-policy-1",
+        apps: {
+          "google-calendar-app": {
+            appId: "google-calendar-app",
+            configKey: "google-calendar",
+            marketplaceName: "openai-curated",
+            pluginName: "google-calendar",
+            allowDestructiveActions: true,
+            mcpServerNames: ["google-calendar"],
           },
         },
-        createdAt: "2026-05-03T00:00:00.000Z",
-        updatedAt: "2026-05-03T00:00:00.000Z",
-      })}\n`,
-    );
+        pluginAppIds: {
+          "google-calendar": ["google-calendar-app"],
+        },
+      },
+      createdAt: "2026-05-03T00:00:00.000Z",
+      updatedAt: "2026-05-03T00:00:00.000Z",
+    });
 
-    const binding = await readCodexAppServerBinding(sessionFile);
+    const binding = await readCodexAppServerBinding(sessionId);
 
     expect(binding?.pluginAppPolicyContext).toBeUndefined();
   });
 
-  it("does not persist public OpenAI as the provider for Codex-native auth bindings", async () => {
-    const sessionFile = path.join(tempDir, "session.json");
+  it("keys new bindings by OpenClaw session id and stores the session key as metadata", async () => {
+    const sessionId = "session";
+    const sessionKey = "agent:main:codex-thread";
     await writeCodexAppServerBinding(
-      sessionFile,
+      { sessionKey, sessionId },
+      {
+        threadId: "thread-session-key",
+        cwd: tempDir,
+      },
+    );
+
+    await expect(readCodexAppServerBinding({ sessionKey, sessionId })).resolves.toMatchObject({
+      threadId: "thread-session-key",
+      sessionKey,
+      sessionId,
+    });
+    await expect(readCodexAppServerBinding(sessionId)).resolves.toMatchObject({
+      threadId: "thread-session-key",
+      sessionKey,
+      sessionId,
+    });
+  });
+
+  it("does not persist public OpenAI as the provider for Codex-native auth bindings", async () => {
+    const sessionId = "session";
+    await writeCodexAppServerBinding(
+      sessionId,
       {
         threadId: "thread-123",
         cwd: tempDir,
@@ -138,10 +168,8 @@ describe("codex app-server session binding", () => {
       nativeAuthLookup,
     );
 
-    const raw = await fs.readFile(resolveCodexAppServerBindingPath(sessionFile), "utf8");
-    const binding = await readCodexAppServerBinding(sessionFile, nativeAuthLookup);
+    const binding = await readCodexAppServerBinding(sessionId, nativeAuthLookup);
 
-    expect(raw).not.toContain('"modelProvider": "openai"');
     expect(binding).toMatchObject({
       threadId: "thread-123",
       authProfileId: "work",
@@ -151,52 +179,46 @@ describe("codex app-server session binding", () => {
   });
 
   it("normalizes older Codex-native bindings that stored public OpenAI provider", async () => {
-    const sessionFile = path.join(tempDir, "session.json");
-    await fs.writeFile(
-      resolveCodexAppServerBindingPath(sessionFile),
-      `${JSON.stringify({
-        schemaVersion: 1,
-        threadId: "thread-123",
-        sessionFile,
-        cwd: tempDir,
-        authProfileId: "work",
-        model: "gpt-5.4-mini",
-        modelProvider: "openai",
-        createdAt: "2026-05-03T00:00:00.000Z",
-        updatedAt: "2026-05-03T00:00:00.000Z",
-      })}\n`,
-    );
+    const sessionId = "session";
+    writeOpenClawStateKvJson(CODEX_APP_SERVER_BINDING_KV_SCOPE, sessionId, {
+      schemaVersion: 1,
+      threadId: "thread-123",
+      sessionId,
+      cwd: tempDir,
+      authProfileId: "work",
+      model: "gpt-5.4-mini",
+      modelProvider: "openai",
+      createdAt: "2026-05-03T00:00:00.000Z",
+      updatedAt: "2026-05-03T00:00:00.000Z",
+    });
 
-    const binding = await readCodexAppServerBinding(sessionFile, nativeAuthLookup);
+    const binding = await readCodexAppServerBinding(sessionId, nativeAuthLookup);
 
     expect(binding?.authProfileId).toBe("work");
     expect(binding?.modelProvider).toBeUndefined();
   });
 
   it("normalizes legacy fast service tier bindings to Codex priority", async () => {
-    const sessionFile = path.join(tempDir, "session.json");
-    await fs.writeFile(
-      resolveCodexAppServerBindingPath(sessionFile),
-      `${JSON.stringify({
-        schemaVersion: 1,
-        threadId: "thread-123",
-        sessionFile,
-        cwd: tempDir,
-        serviceTier: "fast",
-        createdAt: "2026-05-03T00:00:00.000Z",
-        updatedAt: "2026-05-03T00:00:00.000Z",
-      })}\n`,
-    );
+    const sessionId = "session";
+    writeOpenClawStateKvJson(CODEX_APP_SERVER_BINDING_KV_SCOPE, sessionId, {
+      schemaVersion: 1,
+      threadId: "thread-123",
+      sessionId,
+      cwd: tempDir,
+      serviceTier: "fast",
+      createdAt: "2026-05-03T00:00:00.000Z",
+      updatedAt: "2026-05-03T00:00:00.000Z",
+    });
 
-    const binding = await readCodexAppServerBinding(sessionFile);
+    const binding = await readCodexAppServerBinding(sessionId);
 
     expect(binding?.serviceTier).toBe("priority");
   });
 
   it("does not infer native Codex auth from the profile id prefix", async () => {
-    const sessionFile = path.join(tempDir, "session.json");
+    const sessionId = "session";
     await writeCodexAppServerBinding(
-      sessionFile,
+      sessionId,
       {
         threadId: "thread-123",
         cwd: tempDir,
@@ -218,7 +240,7 @@ describe("codex app-server session binding", () => {
       },
     );
 
-    const binding = await readCodexAppServerBinding(sessionFile, {
+    const binding = await readCodexAppServerBinding(sessionId, {
       authProfileStore: {
         version: 1,
         profiles: {
@@ -235,8 +257,8 @@ describe("codex app-server session binding", () => {
   });
 
   it("clears missing bindings without throwing", async () => {
-    const sessionFile = path.join(tempDir, "missing.json");
-    await clearCodexAppServerBinding(sessionFile);
-    await expect(readCodexAppServerBinding(sessionFile)).resolves.toBeUndefined();
+    const sessionId = "missing";
+    await clearCodexAppServerBinding(sessionId);
+    await expect(readCodexAppServerBinding(sessionId)).resolves.toBeUndefined();
   });
 });

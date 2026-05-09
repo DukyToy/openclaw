@@ -29,8 +29,7 @@ const mocks = vi.hoisted(() => {
         },
       },
     })),
-    removeRestartSentinelFile: vi.fn(async () => undefined),
-    resolveRestartSentinelPath: vi.fn(() => "/tmp/restart-sentinel.json"),
+    clearRestartSentinel: vi.fn(async () => undefined),
     formatRestartSentinelMessage: vi.fn(() => "restart message"),
     summarizeRestartSentinel: vi.fn(() => "restart summary"),
     resolveMainSessionKeyFromConfig: vi.fn(() => "agent:main:main"),
@@ -48,9 +47,8 @@ const mocks = vi.hoisted(() => {
           updatedAt: 0,
         },
         store: {},
-        storePath: "/tmp/sessions.json",
+        agentId: "main",
         canonicalKey: "agent:main:main",
-        legacyKey: undefined,
       }),
     ),
     deliveryContextFromSession: vi.fn(
@@ -169,8 +167,7 @@ vi.mock("../agents/agent-scope.js", async () => {
 
 vi.mock("../infra/restart-sentinel.js", () => ({
   readRestartSentinel: mocks.readRestartSentinel,
-  removeRestartSentinelFile: mocks.removeRestartSentinelFile,
-  resolveRestartSentinelPath: mocks.resolveRestartSentinelPath,
+  clearRestartSentinel: mocks.clearRestartSentinel,
   formatRestartSentinelMessage: mocks.formatRestartSentinelMessage,
   summarizeRestartSentinel: mocks.summarizeRestartSentinel,
 }));
@@ -316,14 +313,13 @@ describe("scheduleRestartSentinelWake", () => {
     mocks.loadSessionEntry.mockReset();
     mocks.loadSessionEntry.mockReturnValue({
       cfg: {},
+      agentId: "main",
       entry: {
         sessionId: "agent:main:main",
         updatedAt: 0,
       },
       store: {},
-      storePath: "/tmp/sessions.json",
       canonicalKey: "agent:main:main",
-      legacyKey: undefined,
     });
     mocks.deliveryContextFromSession.mockReset();
     mocks.deliveryContextFromSession.mockReturnValue(undefined);
@@ -344,7 +340,7 @@ describe("scheduleRestartSentinelWake", () => {
     mocks.loadPendingSessionDelivery.mockClear();
     mocks.drainPendingSessionDeliveries.mockClear();
     mocks.recoverPendingSessionDeliveries.mockClear();
-    mocks.removeRestartSentinelFile.mockClear();
+    mocks.clearRestartSentinel.mockClear();
     mocks.injectTimestamp.mockClear();
     mocks.timestampOptsFromConfig.mockClear();
     mocks.recordInboundSessionAndDispatchReply.mockReset();
@@ -602,15 +598,14 @@ describe("scheduleRestartSentinelWake", () => {
     } as Awaited<ReturnType<typeof mocks.readRestartSentinel>>);
     mocks.loadSessionEntry.mockReturnValue({
       cfg: {},
+      agentId: "main",
       entry: {
         sessionId: "agent:main:group",
         updatedAt: 0,
         origin: { provider: "telegram", chatType: "group" },
       },
       store: {},
-      storePath: "/tmp/sessions.json",
       canonicalKey: "agent:main:group",
-      legacyKey: undefined,
     });
     mocks.resolveOutboundTarget.mockReturnValue({ ok: true as const, to: "telegram:-1001" });
 
@@ -646,15 +641,14 @@ describe("scheduleRestartSentinelWake", () => {
     });
     mocks.loadSessionEntry.mockReturnValue({
       cfg: {},
+      agentId: "main",
       entry: {
         sessionId: "agent:main:telegram:group:-1003826723328:topic:13757",
         updatedAt: 0,
         origin: { provider: "telegram", chatType: "group" },
       },
       store: {},
-      storePath: "/tmp/sessions.json",
       canonicalKey: "agent:main:telegram:group:-1003826723328:topic:13757",
-      legacyKey: undefined,
     });
     mocks.deliveryContextFromSession.mockReturnValue({
       channel: "telegram",
@@ -1131,7 +1125,7 @@ describe("scheduleRestartSentinelWake", () => {
 
     await scheduleRestartSentinelWake({ deps: {} as never });
 
-    expect(mocks.removeRestartSentinelFile).not.toHaveBeenCalled();
+    expect(mocks.clearRestartSentinel).not.toHaveBeenCalled();
     expect(mocks.drainPendingSessionDeliveries).not.toHaveBeenCalled();
     expect(mocks.logWarn).toHaveBeenCalledWith(
       "startup task failed",
@@ -1297,9 +1291,8 @@ describe("scheduleRestartSentinelWake", () => {
           origin: { provider: "matrix", accountId: "acct-thread", threadId: "$thread-event" },
         },
         store: {},
-        storePath: "/tmp/sessions.json",
+        agentId: "main",
         canonicalKey: "agent:main:matrix:channel:!lowercased:example.org:thread:$thread-event",
-        legacyKey: undefined,
       })
       .mockReturnValueOnce({
         cfg: {},
@@ -1310,9 +1303,8 @@ describe("scheduleRestartSentinelWake", () => {
           lastTo: "room:!MixedCase:example.org",
         },
         store: {},
-        storePath: "/tmp/sessions.json",
+        agentId: "main",
         canonicalKey: "agent:main:matrix:channel:!lowercased:example.org",
-        legacyKey: undefined,
       });
     mocks.deliveryContextFromSession
       .mockReturnValueOnce({

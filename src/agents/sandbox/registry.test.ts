@@ -1,76 +1,42 @@
 import fs from "node:fs/promises";
+import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-type WriteDelayConfig = {
-  targetFile: "containers.json" | "browsers.json" | null;
-  containerName: string;
-  started: boolean;
-  markStarted: () => void;
-  waitForRelease: Promise<void>;
-};
+import { closeOpenClawStateDatabaseForTest } from "../../state/openclaw-state-db.js";
 
 const {
   TEST_STATE_DIR,
+  SANDBOX_STATE_DIR,
   SANDBOX_REGISTRY_PATH,
   SANDBOX_BROWSER_REGISTRY_PATH,
   SANDBOX_CONTAINERS_DIR,
   SANDBOX_BROWSERS_DIR,
-  writeGateState,
 } = vi.hoisted(() => {
   const path = require("node:path");
   const { mkdtempSync } = require("node:fs");
   const { tmpdir } = require("node:os");
   const baseDir = mkdtempSync(path.join(tmpdir(), "openclaw-sandbox-registry-"));
+  const sandboxDir = path.join(baseDir, "sandbox");
 
   return {
     TEST_STATE_DIR: baseDir,
-    SANDBOX_REGISTRY_PATH: path.join(baseDir, "containers.json"),
-    SANDBOX_BROWSER_REGISTRY_PATH: path.join(baseDir, "browsers.json"),
-    SANDBOX_CONTAINERS_DIR: path.join(baseDir, "containers"),
-    SANDBOX_BROWSERS_DIR: path.join(baseDir, "browsers"),
-    writeGateState: { active: null as WriteDelayConfig | null },
+    SANDBOX_STATE_DIR: sandboxDir,
+    SANDBOX_REGISTRY_PATH: path.join(sandboxDir, "containers.json"),
+    SANDBOX_BROWSER_REGISTRY_PATH: path.join(sandboxDir, "browsers.json"),
+    SANDBOX_CONTAINERS_DIR: path.join(sandboxDir, "containers"),
+    SANDBOX_BROWSERS_DIR: path.join(sandboxDir, "browsers"),
   };
 });
 
 vi.mock("./constants.js", () => ({
-  SANDBOX_STATE_DIR: TEST_STATE_DIR,
+  SANDBOX_STATE_DIR,
   SANDBOX_REGISTRY_PATH,
   SANDBOX_BROWSER_REGISTRY_PATH,
   SANDBOX_CONTAINERS_DIR,
   SANDBOX_BROWSERS_DIR,
 }));
 
-vi.mock("../../infra/json-files.js", async () => {
-  const actual = await vi.importActual<typeof import("../../infra/json-files.js")>(
-    "../../infra/json-files.js",
-  );
-  return {
-    ...actual,
-    writeJson: async (
-      filePath: string,
-      value: unknown,
-      options?: Parameters<typeof actual.writeJson>[2],
-    ) => {
-      const payload = JSON.stringify(value);
-      const gate = writeGateState.active;
-      if (
-        gate &&
-        (!gate.targetFile || filePath.includes(gate.targetFile)) &&
-        payloadMentionsContainer(payload, gate.containerName)
-      ) {
-        if (!gate.started) {
-          gate.started = true;
-          gate.markStarted();
-        }
-        await gate.waitForRelease;
-      }
-      await actual.writeJson(filePath, value, options);
-    },
-  };
-});
-
+import { migrateLegacySandboxRegistryFiles } from "../../commands/doctor-sandbox-registry-migration.js";
 import {
-  migrateLegacySandboxRegistryFiles,
   readBrowserRegistry,
   readRegistry,
   readRegistryEntry,
@@ -84,60 +50,36 @@ type SandboxBrowserRegistryEntry = import("./registry.js").SandboxBrowserRegistr
 type SandboxRegistryEntry = import("./registry.js").SandboxRegistryEntry;
 type MigrationResult = Awaited<ReturnType<typeof migrateLegacySandboxRegistryFiles>>[number];
 
-function payloadMentionsContainer(payload: string, containerName: string): boolean {
-  return (
-    payload.includes(`"containerName":"${containerName}"`) ||
-    payload.includes(`"containerName": "${containerName}"`)
-  );
-}
+const originalOpenClawStateDir = process.env.OPENCLAW_STATE_DIR;
 
 async function seedMalformedContainerRegistry(payload: string) {
+  await fs.mkdir(path.dirname(SANDBOX_REGISTRY_PATH), { recursive: true });
   await fs.writeFile(SANDBOX_REGISTRY_PATH, payload, "utf-8");
 }
 
 async function seedMalformedBrowserRegistry(payload: string) {
+  await fs.mkdir(path.dirname(SANDBOX_BROWSER_REGISTRY_PATH), { recursive: true });
   await fs.writeFile(SANDBOX_BROWSER_REGISTRY_PATH, payload, "utf-8");
 }
 
-function installWriteGate(
-  targetFile: "containers.json" | "browsers.json" | null,
-  containerName: string,
-): { waitForStart: Promise<void>; release: () => void } {
-  let markStarted = () => {};
-  const waitForStart = new Promise<void>((resolve) => {
-    markStarted = resolve;
-  });
-  let resolveRelease = () => {};
-  const waitForRelease = new Promise<void>((resolve) => {
-    resolveRelease = resolve;
-  });
-  writeGateState.active = {
-    targetFile,
-    containerName,
-    started: false,
-    markStarted,
-    waitForRelease,
-  };
-  return {
-    waitForStart,
-    release: () => {
-      resolveRelease();
-      writeGateState.active = null;
-    },
-  };
-}
-
 beforeEach(() => {
-  writeGateState.active = null;
+  process.env.OPENCLAW_STATE_DIR = TEST_STATE_DIR;
 });
 
 afterEach(async () => {
+  closeOpenClawStateDatabaseForTest();
   await fs.rm(SANDBOX_CONTAINERS_DIR, { recursive: true, force: true });
   await fs.rm(SANDBOX_BROWSERS_DIR, { recursive: true, force: true });
   await fs.rm(SANDBOX_REGISTRY_PATH, { force: true });
   await fs.rm(SANDBOX_BROWSER_REGISTRY_PATH, { force: true });
   await fs.rm(`${SANDBOX_REGISTRY_PATH}.lock`, { force: true });
   await fs.rm(`${SANDBOX_BROWSER_REGISTRY_PATH}.lock`, { force: true });
+  await fs.rm(path.join(TEST_STATE_DIR, "state"), { recursive: true, force: true });
+  if (originalOpenClawStateDir === undefined) {
+    delete process.env.OPENCLAW_STATE_DIR;
+  } else {
+    process.env.OPENCLAW_STATE_DIR = originalOpenClawStateDir;
+  }
 });
 
 afterAll(async () => {
@@ -170,10 +112,12 @@ function containerEntry(overrides: Partial<SandboxRegistryEntry> = {}): SandboxR
 }
 
 async function seedContainerRegistry(entries: SandboxRegistryEntry[]) {
+  await fs.mkdir(path.dirname(SANDBOX_REGISTRY_PATH), { recursive: true });
   await fs.writeFile(SANDBOX_REGISTRY_PATH, `${JSON.stringify({ entries }, null, 2)}\n`, "utf-8");
 }
 
 async function seedBrowserRegistry(entries: SandboxBrowserRegistryEntry[]) {
+  await fs.mkdir(path.dirname(SANDBOX_BROWSER_REGISTRY_PATH), { recursive: true });
   await fs.writeFile(
     SANDBOX_BROWSER_REGISTRY_PATH,
     `${JSON.stringify({ entries }, null, 2)}\n`,
@@ -208,6 +152,24 @@ function requireMigrationResult(
     throw new Error(`expected migration result for ${kind}`);
   }
   return result;
+}
+
+async function seedContainerShard(entry: SandboxRegistryEntry) {
+  await fs.mkdir(SANDBOX_CONTAINERS_DIR, { recursive: true });
+  await fs.writeFile(
+    path.join(SANDBOX_CONTAINERS_DIR, `${entry.containerName}.json`),
+    `${JSON.stringify(entry)}\n`,
+    "utf-8",
+  );
+}
+
+async function seedBrowserShard(entry: SandboxBrowserRegistryEntry) {
+  await fs.mkdir(SANDBOX_BROWSERS_DIR, { recursive: true });
+  await fs.writeFile(
+    path.join(SANDBOX_BROWSERS_DIR, `${entry.containerName}.json`),
+    `${JSON.stringify(entry)}\n`,
+    "utf-8",
+  );
 }
 
 describe("registry race safety", () => {
@@ -291,7 +253,37 @@ describe("registry race safety", () => {
     expect(browser?.configHash).toBe("legacy-browser-hash");
   });
 
-  it("does not overwrite newer sharded entries during legacy migration", async () => {
+  it("migrates legacy sharded container and browser registry entries", async () => {
+    await seedContainerShard(
+      containerEntry({
+        containerName: "legacy-shard-container",
+        sessionKey: "agent:legacy-shard",
+      }),
+    );
+    await seedBrowserShard(
+      browserEntry({
+        containerName: "legacy-shard-browser",
+        sessionKey: "agent:legacy-shard",
+        cdpPort: 9334,
+      }),
+    );
+
+    await expect(migrateLegacySandboxRegistryFiles()).resolves.toEqual([
+      expect.objectContaining({ kind: "containers", status: "migrated", entries: 1 }),
+      expect.objectContaining({ kind: "browsers", status: "migrated", entries: 1 }),
+    ]);
+
+    await expect(fs.access(SANDBOX_CONTAINERS_DIR)).rejects.toThrow();
+    await expect(fs.access(SANDBOX_BROWSERS_DIR)).rejects.toThrow();
+    await expect(readRegistryEntry("legacy-shard-container")).resolves.toEqual(
+      expect.objectContaining({ sessionKey: "agent:legacy-shard" }),
+    );
+    await expect(readBrowserRegistry()).resolves.toEqual({
+      entries: [expect.objectContaining({ containerName: "legacy-shard-browser", cdpPort: 9334 })],
+    });
+  });
+
+  it("does not overwrite newer SQLite entries during legacy migration", async () => {
     await updateRegistry(
       containerEntry({
         containerName: "container-a",
@@ -314,7 +306,7 @@ describe("registry race safety", () => {
     expect(entry?.lastUsedAtMs).toBe(10);
   });
 
-  it("reads a single sharded entry without scanning the full registry", async () => {
+  it("reads a single SQLite entry without scanning the full registry", async () => {
     await updateRegistry(containerEntry({ containerName: "container-x", sessionKey: "sess:x" }));
     await updateRegistry(containerEntry({ containerName: "container-y", sessionKey: "sess:y" }));
 
@@ -322,6 +314,46 @@ describe("registry race safety", () => {
     expect(entry?.containerName).toBe("container-x");
     expect(entry?.sessionKey).toBe("sess:x");
     await expect(readRegistryEntry("missing-container")).resolves.toBeNull();
+  });
+
+  it("keeps container registry readable from SQLite without compatibility shards", async () => {
+    await updateRegistry(
+      containerEntry({ containerName: "container-sqlite", sessionKey: "sess:x" }),
+    );
+
+    await expect(fs.access(SANDBOX_CONTAINERS_DIR)).rejects.toThrow();
+    await expect(readRegistryEntry("container-sqlite")).resolves.toEqual(
+      expect.objectContaining({
+        containerName: "container-sqlite",
+        sessionKey: "sess:x",
+      }),
+    );
+    await expect(readRegistry()).resolves.toEqual({
+      entries: [
+        expect.objectContaining({
+          containerName: "container-sqlite",
+          sessionKey: "sess:x",
+        }),
+      ],
+    });
+  });
+
+  it("keeps SQLite container registry primary when compatibility shards are stale", async () => {
+    const entry = containerEntry({
+      containerName: "container-stale-shard",
+      sessionKey: "sqlite-session",
+    });
+    await updateRegistry(entry);
+    await seedContainerShard({ ...entry, sessionKey: "stale-json-session" });
+
+    await expect(readRegistry()).resolves.toEqual({
+      entries: [
+        expect.objectContaining({
+          containerName: "container-stale-shard",
+          sessionKey: "sqlite-session",
+        }),
+      ],
+    });
   });
 
   it("keeps both container updates under concurrent writes", async () => {
@@ -340,29 +372,22 @@ describe("registry race safety", () => {
     ).toEqual(["container-a", "container-b"]);
   });
 
-  it("prevents concurrent container remove/update from resurrecting deleted entries", async () => {
+  it("removes container entries from SQLite", async () => {
     await updateRegistry(containerEntry({ containerName: "container-x" }));
-    const writeGate = installWriteGate(null, "container-x");
-
-    const updatePromise = updateRegistry(
-      containerEntry({ containerName: "container-x", configHash: "updated" }),
-    );
-    await writeGate.waitForStart;
-    const removePromise = removeRegistryEntry("container-x");
-    writeGate.release();
-    await Promise.all([updatePromise, removePromise]);
+    await removeRegistryEntry("container-x");
 
     const registry = await readRegistry();
     expect(registry.entries).toHaveLength(0);
   });
 
-  it("stores unsafe container names as encoded shard filenames", async () => {
+  it("stores unsafe container names without creating filesystem paths", async () => {
     await updateRegistry(containerEntry({ containerName: "../escape" }));
 
     const registry = await readRegistry();
 
     expect(registry.entries.map((entry) => entry.containerName)).toEqual(["../escape"]);
     await expectPathMissing(`${TEST_STATE_DIR}/escape.json`);
+    await expectPathMissing(SANDBOX_CONTAINERS_DIR);
   });
 
   it("returns registry entries in deterministic container-name order", async () => {
@@ -396,17 +421,25 @@ describe("registry race safety", () => {
     ).toEqual(["browser-a", "browser-b"]);
   });
 
-  it("prevents concurrent browser remove/update from resurrecting deleted entries", async () => {
-    await updateBrowserRegistry(browserEntry({ containerName: "browser-x" }));
-    const writeGate = installWriteGate(null, "browser-x");
-
-    const updatePromise = updateBrowserRegistry(
-      browserEntry({ containerName: "browser-x", configHash: "updated" }),
+  it("keeps browser registry readable from SQLite without compatibility shards", async () => {
+    await updateBrowserRegistry(
+      browserEntry({ containerName: "browser-sqlite", sessionKey: "sess:browser" }),
     );
-    await writeGate.waitForStart;
-    const removePromise = removeBrowserRegistryEntry("browser-x");
-    writeGate.release();
-    await Promise.all([updatePromise, removePromise]);
+
+    await expect(fs.access(SANDBOX_BROWSERS_DIR)).rejects.toThrow();
+    await expect(readBrowserRegistry()).resolves.toEqual({
+      entries: [
+        expect.objectContaining({
+          containerName: "browser-sqlite",
+          sessionKey: "sess:browser",
+        }),
+      ],
+    });
+  });
+
+  it("removes browser entries from SQLite", async () => {
+    await updateBrowserRegistry(browserEntry({ containerName: "browser-x" }));
+    await removeBrowserRegistryEntry("browser-x");
 
     const registry = await readBrowserRegistry();
     expect(registry.entries).toHaveLength(0);

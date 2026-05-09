@@ -75,7 +75,7 @@ describe("timeout-triggered compaction", () => {
     expect(mockedCompactDirect).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: "test-session",
-        sessionFile: "/tmp/session.json",
+        transcriptScope: { agentId: "main", sessionId: "test-session" },
         tokenBudget: 200000,
         force: true,
         compactionTarget: "budget",
@@ -120,7 +120,6 @@ describe("timeout-triggered compaction", () => {
         tokensBefore: 160000,
         tokensAfter: 60000,
         sessionId: "timeout-rotated-session",
-        sessionFile: "/tmp/timeout-rotated-session.json",
       }),
     );
     // Second attempt succeeds
@@ -128,7 +127,6 @@ describe("timeout-triggered compaction", () => {
       makeAttemptResult({
         promptError: null,
         sessionIdUsed: "timeout-rotated-session",
-        sessionFileUsed: "/tmp/timeout-rotated-session.json",
       }),
     );
 
@@ -140,7 +138,6 @@ describe("timeout-triggered compaction", () => {
       2,
       expect.objectContaining({
         sessionId: "timeout-rotated-session",
-        sessionFile: "/tmp/timeout-rotated-session.json",
       }),
     );
     expect(mockedRunPostCompactionSideEffects).not.toHaveBeenCalled();
@@ -449,7 +446,7 @@ describe("timeout-triggered compaction", () => {
     await runEmbeddedPiAgent(overflowBaseRunParams);
 
     expect(mockedGlobalHookRunner.runBeforeCompaction).toHaveBeenCalledWith(
-      { messageCount: -1, sessionFile: "/tmp/session.json" },
+      { messageCount: -1 },
       expect.objectContaining({
         sessionKey: "test-key",
       }),
@@ -459,7 +456,6 @@ describe("timeout-triggered compaction", () => {
         messageCount: -1,
         compactedCount: -1,
         tokenCount: 70,
-        sessionFile: "/tmp/session.json",
       },
       expect.objectContaining({
         sessionKey: "test-key",

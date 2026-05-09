@@ -1,15 +1,12 @@
 import path from "node:path";
-import { parseUsageCountedSessionIdFromFileName } from "../config/sessions/artifacts.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import { normalizeAgentId } from "../routing/session-key.js";
-import { normalizeOptionalString } from "../shared/string-coerce.js";
 
-export { loadCombinedSessionStoreForGateway } from "../config/sessions/combined-store-gateway.js";
+export { loadCombinedSessionEntriesForGateway } from "../config/sessions/combined-session-entries-gateway.js";
 
 export type SessionTranscriptHitIdentity = {
   stem: string;
   ownerAgentId?: string;
-  archived: boolean;
 };
 
 function parseSessionsPath(hitPath: string): { base: string; ownerAgentId?: string } {
@@ -28,9 +25,8 @@ function parseSessionsPath(hitPath: string): { base: string; ownerAgentId?: stri
 
 /**
  * Derive transcript stem `S` from a memory search hit path for `source === "sessions"`.
- * Builtin index uses `sessions/<basename>.jsonl`; QMD exports use `<stem>.md`.
- * Archived transcripts (`.jsonl.reset.<iso>` / `.jsonl.deleted.<iso>`) resolve
- * to the same stem as the live `.jsonl` they were rotated from.
+ * Builtin index uses `sessions/<agent>/<session>`; QMD exports use `<stem>.md`.
+ * Legacy JSONL source paths are ignored; active transcript identity is SQLite.
  */
 export function extractTranscriptStemFromSessionsMemoryHit(hitPath: string): string | null {
   return extractTranscriptIdentityFromSessionsMemoryHit(hitPath)?.stem ?? null;
@@ -40,47 +36,32 @@ export function extractTranscriptIdentityFromSessionsMemoryHit(
   hitPath: string,
 ): SessionTranscriptHitIdentity | null {
   const { base, ownerAgentId } = parseSessionsPath(hitPath);
-  const archivedStem = parseUsageCountedSessionIdFromFileName(base);
-  if (archivedStem && base !== `${archivedStem}.jsonl`) {
-    return { stem: archivedStem, ownerAgentId, archived: true };
-  }
-  if (base.endsWith(".jsonl")) {
-    const stem = base.slice(0, -".jsonl".length);
-    return stem ? { stem, ownerAgentId, archived: false } : null;
-  }
   if (base.endsWith(".md")) {
     const stem = base.slice(0, -".md".length);
-    return stem ? { stem, archived: false } : null;
+    return stem ? { stem } : null;
+  }
+  if (base.includes(".jsonl")) {
+    return null;
+  }
+  if (hitPath.replace(/\\/g, "/").startsWith("sessions/") && base) {
+    return { stem: base, ownerAgentId };
   }
   return null;
 }
 
 /**
- * Map transcript stem to canonical session store keys (all agents in the combined store).
+ * Map transcript stem to canonical session row keys across all agents.
  * Session tools visibility and agent-to-agent policy are enforced by the caller (e.g.
  * `createSessionVisibilityGuard`), including cross-agent cases.
  */
 export function resolveTranscriptStemToSessionKeys(params: {
-  store: Record<string, SessionEntry>;
+  entries: Record<string, SessionEntry>;
   stem: string;
-  archivedOwnerAgentId?: string;
 }): string[] {
-  const { store } = params;
   const matches: string[] = [];
-  const stemAsFile = params.stem.endsWith(".jsonl") ? params.stem : `${params.stem}.jsonl`;
-  const parsedStemId = parseUsageCountedSessionIdFromFileName(stemAsFile);
 
-  for (const [sessionKey, entry] of Object.entries(store)) {
-    const sessionFile = normalizeOptionalString(entry.sessionFile);
-    if (sessionFile) {
-      const base = path.basename(sessionFile);
-      const fileStem = base.endsWith(".jsonl") ? base.slice(0, -".jsonl".length) : base;
-      if (fileStem === params.stem) {
-        matches.push(sessionKey);
-        continue;
-      }
-    }
-    if (entry.sessionId === params.stem || (parsedStemId && entry.sessionId === parsedStemId)) {
+  for (const [sessionKey, entry] of Object.entries(params.entries)) {
+    if (entry.sessionId === params.stem) {
       matches.push(sessionKey);
     }
   }
@@ -88,8 +69,5 @@ export function resolveTranscriptStemToSessionKeys(params: {
   if (deduped.length > 0) {
     return deduped;
   }
-  const archivedOwnerAgentId = normalizeOptionalString(params.archivedOwnerAgentId);
-  return archivedOwnerAgentId
-    ? [`agent:${normalizeAgentId(archivedOwnerAgentId)}:${params.stem}`]
-    : [];
+  return [];
 }

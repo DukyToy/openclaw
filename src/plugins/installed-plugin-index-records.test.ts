@@ -2,7 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { resolveLegacyInstalledPluginIndexStorePath } from "../commands/doctor/legacy/installed-plugin-index-path.js";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
+import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
+import { readOpenClawStateKvJson } from "../state/openclaw-state-kv.js";
 import type { PluginCandidate } from "./discovery.js";
 import {
   loadInstalledPluginIndexInstallRecords,
@@ -10,7 +13,6 @@ import {
   readPersistedInstalledPluginIndexInstallRecords,
   recordPluginInstallInRecords,
   removePluginInstallRecordFromRecords,
-  resolveInstalledPluginIndexRecordsStorePath,
   withoutPluginInstallRecords,
   writePersistedInstalledPluginIndexInstallRecords,
 } from "./installed-plugin-index-records.js";
@@ -46,6 +48,7 @@ function createPluginCandidate(stateDir: string, pluginId: string): PluginCandid
 }
 
 afterEach(() => {
+  closeOpenClawStateDatabaseForTest();
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -71,9 +74,14 @@ describe("plugin index install records store", () => {
       },
     );
 
-    const indexPath = resolveInstalledPluginIndexRecordsStorePath({ stateDir });
+    const indexPath = resolveLegacyInstalledPluginIndexStorePath({ stateDir });
     expect(indexPath).toBe(path.join(stateDir, "plugins", "installs.json"));
-    expect(JSON.parse(fs.readFileSync(indexPath, "utf8"))).toMatchObject({
+    expect(fs.existsSync(indexPath)).toBe(false);
+    expect(
+      readOpenClawStateKvJson("installed_plugin_index", "current", {
+        env: { OPENCLAW_STATE_DIR: stateDir },
+      }),
+    ).toMatchObject({
       version: 1,
       generatedAtMs: 1777118400000,
       installRecords: {
@@ -117,10 +125,11 @@ describe("plugin index install records store", () => {
       },
     );
 
+    expect(fs.existsSync(resolveLegacyInstalledPluginIndexStorePath({ stateDir }))).toBe(false);
     expect(
-      JSON.parse(
-        fs.readFileSync(resolveInstalledPluginIndexRecordsStorePath({ stateDir }), "utf8"),
-      ),
+      readOpenClawStateKvJson("installed_plugin_index", "current", {
+        env: { OPENCLAW_STATE_DIR: stateDir },
+      }),
     ).toMatchObject({
       installRecords: {
         missing: {
@@ -165,9 +174,9 @@ describe("plugin index install records store", () => {
     });
   });
 
-  it("reads legacy persisted records when the plugin index has no plugin list", async () => {
+  it("ignores legacy persisted records until doctor imports the plugin index", async () => {
     const stateDir = makeStateDir();
-    const indexPath = resolveInstalledPluginIndexRecordsStorePath({ stateDir });
+    const indexPath = resolveLegacyInstalledPluginIndexStorePath({ stateDir });
     fs.mkdirSync(path.dirname(indexPath), { recursive: true });
     fs.writeFileSync(
       indexPath,
@@ -183,13 +192,7 @@ describe("plugin index install records store", () => {
       "utf8",
     );
 
-    await expect(loadInstalledPluginIndexInstallRecords({ stateDir })).resolves.toEqual({
-      legacy: {
-        source: "npm",
-        spec: "legacy@1.0.0",
-        installPath: path.join(stateDir, "plugins", "legacy"),
-      },
-    });
+    await expect(loadInstalledPluginIndexInstallRecords({ stateDir })).resolves.toEqual({});
   });
 
   it("recovers managed npm plugin records when the persisted ledger is empty", async () => {
@@ -206,7 +209,7 @@ describe("plugin index install records store", () => {
       pluginId: "codex",
       version: "2026.5.2",
     });
-    const indexPath = resolveInstalledPluginIndexRecordsStorePath({ stateDir });
+    const indexPath = resolveLegacyInstalledPluginIndexStorePath({ stateDir });
     fs.mkdirSync(path.dirname(indexPath), { recursive: true });
     fs.writeFileSync(indexPath, JSON.stringify({ installRecords: {}, plugins: [] }), "utf8");
 
@@ -409,7 +412,7 @@ describe("plugin index install records store", () => {
     const stateDir = makeStateDir();
     fs.mkdirSync(path.join(stateDir, "plugins"), { recursive: true });
     fs.writeFileSync(
-      resolveInstalledPluginIndexRecordsStorePath({ stateDir }),
+      resolveLegacyInstalledPluginIndexStorePath({ stateDir }),
       JSON.stringify({ version: 999, records: {} }),
     );
 

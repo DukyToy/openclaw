@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { resolveSessionTranscriptsDirForAgent } from "openclaw/plugin-sdk/memory-host-core";
 import { formatMemoryDreamingDay } from "openclaw/plugin-sdk/memory-host-status";
 import { buildAgentSessionKey } from "openclaw/plugin-sdk/routing";
 import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/text-runtime";
@@ -36,11 +35,16 @@ import {
   listCronJobs,
   readDoctorMemoryStatus,
   readEffectiveTools,
-  readRawQaSessionStore,
+  readQaCommitmentStore,
+  readQaCrestodianAuditEntries,
+  readRawQaSessionEntries,
   readSkillStatus,
   resolveGeneratedImagePath,
   runAgentPrompt,
   runQaCli,
+  setQaActiveMemorySessionDisabled,
+  seedQaCommitmentStore,
+  seedQaSessionTranscript,
   startAgentRun,
   waitForAgentRun,
   writeWorkspaceSkill,
@@ -161,8 +165,13 @@ function createQaSuiteScenarioDeps(params: QaSuiteScenarioDepsParams) {
     readConfigSnapshot,
     createSession,
     readEffectiveTools,
+    readQaCommitmentStore,
+    readQaCrestodianAuditEntries,
     readSkillStatus,
-    readRawQaSessionStore,
+    readRawQaSessionEntries,
+    setQaActiveMemorySessionDisabled,
+    seedQaCommitmentStore,
+    seedQaSessionTranscript,
     runQaCli,
     extractMediaPathFromText,
     resolveGeneratedImagePath,
@@ -181,7 +190,6 @@ function createQaSuiteScenarioDeps(params: QaSuiteScenarioDepsParams) {
     handleQaAction,
     extractQaToolPayload,
     formatMemoryDreamingDay,
-    resolveSessionTranscriptsDirForAgent,
     buildAgentSessionKey,
     normalizeLowercaseStringOrEmpty,
     formatErrorMessage: params.formatErrorMessage,

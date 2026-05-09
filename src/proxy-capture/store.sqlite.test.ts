@@ -1,7 +1,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it } from "vitest";
+import { readSqliteNumberPragma } from "../infra/sqlite-pragma.test-support.js";
+import {
+  collectSqliteSchemaShape,
+  createSqliteSchemaShapeFromSql,
+} from "../state/sqlite-schema-shape.test-support.js";
 import {
   acquireDebugProxyCaptureStore,
   closeDebugProxyCaptureStore,
@@ -9,6 +14,7 @@ import {
   getDebugProxyCaptureStore,
   persistEventPayload,
 } from "./store.sqlite.js";
+import type { CaptureQueryRowsByPreset } from "./types.js";
 
 const cleanupDirs: string[] = [];
 
@@ -29,6 +35,27 @@ function makeStore() {
 }
 
 describe("DebugProxyCaptureStore", () => {
+  it("types query preset rows by preset", () => {
+    const store = null as unknown as DebugProxyCaptureStore;
+
+    if (false) {
+      expectTypeOf(store.queryPreset("double-sends")).toEqualTypeOf<
+        CaptureQueryRowsByPreset["double-sends"][]
+      >();
+      expectTypeOf(store.queryPreset("missing-ack")).toEqualTypeOf<
+        CaptureQueryRowsByPreset["missing-ack"][]
+      >();
+
+      // @ts-expect-error Preset-specific rows do not expose other preset columns.
+      store.queryPreset("double-sends")[0]?.outboundFrames;
+
+      // @ts-expect-error Preset-specific rows do not expose other preset columns.
+      store.queryPreset("missing-ack")[0]?.duplicateCount;
+    }
+
+    expect(true).toBe(true);
+  });
+
   it("keeps the cached store open until the last lease releases", () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "openclaw-proxy-capture-lease-"));
     cleanupDirs.push(root);
@@ -56,6 +83,22 @@ describe("DebugProxyCaptureStore", () => {
     store.close();
     store.close();
     expect(store.isClosed).toBe(true);
+  });
+
+  it("creates the capture schema from the committed SQL shape", () => {
+    const store = makeStore();
+
+    expect(collectSqliteSchemaShape(store.db)).toEqual(
+      createSqliteSchemaShapeFromSql(new URL("./schema.sql", import.meta.url)),
+    );
+  });
+
+  it("uses the shared SQLite durability pragmas", () => {
+    const store = makeStore();
+
+    expect(readSqliteNumberPragma(store.db, "busy_timeout")).toBe(30_000);
+    expect(readSqliteNumberPragma(store.db, "foreign_keys")).toBe(1);
+    expect(readSqliteNumberPragma(store.db, "synchronous")).toBe(1);
   });
 
   it("stores sessions, blobs, and duplicate-send query results", () => {
@@ -152,5 +195,40 @@ describe("DebugProxyCaptureStore", () => {
     expect(result.blobs).toBe(0);
     expect(store.readBlob(sharedPayload.dataBlobId ?? "")).toContain('"shared":true');
     expect(store.listSessions(10).map((session) => session.id)).toEqual(["session-b"]);
+  });
+
+  it("purges sessions, events, and blobs in one store mutation", () => {
+    const store = makeStore();
+    store.upsertSession({
+      id: "session-purge",
+      startedAt: Date.now(),
+      mode: "proxy-run",
+      sourceScope: "openclaw",
+      sourceProcess: "openclaw",
+      dbPath: store.dbPath,
+      blobDir: store.blobDir,
+    });
+    const payload = persistEventPayload(store, {
+      data: "purge me",
+      contentType: "text/plain",
+    });
+    store.recordEvent({
+      sessionId: "session-purge",
+      ts: Date.now(),
+      sourceScope: "openclaw",
+      sourceProcess: "openclaw",
+      protocol: "https",
+      direction: "outbound",
+      kind: "request",
+      flowId: "flow-purge",
+      method: "POST",
+      host: "api.example.com",
+      path: "/v1/purge",
+      ...payload,
+    });
+
+    expect(store.purgeAll()).toEqual({ sessions: 1, events: 1, blobs: 1 });
+    expect(store.listSessions(10)).toEqual([]);
+    expect(store.readBlob(payload.dataBlobId ?? "")).toBeNull();
   });
 });

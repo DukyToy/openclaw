@@ -1,14 +1,13 @@
-import { mkdirSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { requireNodeSqlite } from "../infra/node-sqlite.js";
+import { openOpenClawStateDatabase } from "../state/openclaw-state-db.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { createManagedTaskFlow, resetTaskFlowRegistryForTests } from "./task-flow-registry.js";
 import {
   createTaskRecord,
   deleteTaskRecordById,
   findTaskByRunId,
-  markTaskLostById,
   maybeDeliverTaskStateChangeUpdate,
   resetTaskRegistryForTests,
 } from "./task-registry.js";
@@ -17,7 +16,16 @@ import {
   configureTaskRegistryRuntime,
   type TaskRegistryObserverEvent,
 } from "./task-registry.store.js";
+import { loadTaskRegistryStateFromSqlite } from "./task-registry.store.sqlite.js";
 import type { TaskRecord } from "./task-registry.types.js";
+import {
+  parseOptionalTaskTerminalOutcome,
+  parseTaskDeliveryStatus,
+  parseTaskNotifyPolicy,
+  parseTaskRuntime,
+  parseTaskScopeKind,
+  parseTaskStatus,
+} from "./task-registry.types.js";
 
 const ORIGINAL_STATE_DIR = process.env.OPENCLAW_STATE_DIR;
 
@@ -96,6 +104,51 @@ describe("task-registry store runtime", () => {
     };
     expect(latestSnapshot.tasks.size).toBe(2);
     expect(latestSnapshot.tasks.get("task-restored")?.task).toBe("Restored task");
+  });
+
+  it("rejects invalid persisted task enum values", () => {
+    expect(parseTaskRuntime("cron")).toBe("cron");
+    expect(parseTaskScopeKind("system")).toBe("system");
+    expect(parseTaskStatus("running")).toBe("running");
+    expect(parseTaskDeliveryStatus("pending")).toBe("pending");
+    expect(parseTaskNotifyPolicy("done_only")).toBe("done_only");
+    expect(parseOptionalTaskTerminalOutcome("blocked")).toBe("blocked");
+    expect(parseOptionalTaskTerminalOutcome(null)).toBeUndefined();
+
+    expect(() => parseTaskRuntime("timer")).toThrow("Invalid persisted task runtime");
+    expect(() => parseTaskScopeKind("workspace")).toThrow("Invalid persisted task scope kind");
+    expect(() => parseTaskStatus("done")).toThrow("Invalid persisted task status");
+    expect(() => parseTaskDeliveryStatus("ok")).toThrow("Invalid persisted task delivery status");
+    expect(() => parseTaskNotifyPolicy("verbose")).toThrow("Invalid persisted task notify policy");
+    expect(() => parseOptionalTaskTerminalOutcome("failed")).toThrow(
+      "Invalid persisted task terminal outcome",
+    );
+  });
+
+  it("rejects corrupt persisted task rows during sqlite restore", async () => {
+    await withOpenClawTestState(
+      { layout: "state-only", prefix: "openclaw-task-store-corrupt-" },
+      async () => {
+        resetTaskRegistryForTests();
+        const created = createTaskRecord({
+          runtime: "cron",
+          ownerKey: "agent:main:main",
+          scopeKind: "session",
+          sourceId: "job-corrupt",
+          runId: "run-corrupt-task-status",
+          task: "Corrupt task row",
+          status: "running",
+          deliveryStatus: "not_applicable",
+          notifyPolicy: "silent",
+        });
+
+        openOpenClawStateDatabase()
+          .db.prepare("UPDATE task_runs SET status = ? WHERE task_id = ?")
+          .run("done", created.taskId);
+
+        expect(() => loadTaskRegistryStateFromSqlite()).toThrow("Invalid persisted task status");
+      },
+    );
   });
 
   it("emits incremental observer events for restore, mutation, and delete", () => {
@@ -312,184 +365,9 @@ describe("task-registry store runtime", () => {
 
         const registryDir = resolveTaskRegistryDir(process.env);
         const sqlitePath = resolveTaskRegistrySqlitePath(process.env);
+        expect(sqlitePath.endsWith(path.join("state", "openclaw.sqlite"))).toBe(true);
         expect(statSync(registryDir).mode & 0o777).toBe(0o700);
         expect(statSync(sqlitePath).mode & 0o777).toBe(0o600);
-      },
-    );
-  });
-
-  it("migrates legacy ownerless cron rows to system scope", async () => {
-    await withOpenClawTestState(
-      { layout: "state-only", prefix: "openclaw-task-store-legacy-" },
-      async () => {
-        const sqlitePath = resolveTaskRegistrySqlitePath(process.env);
-        mkdirSync(path.dirname(sqlitePath), { recursive: true });
-        const { DatabaseSync } = requireNodeSqlite();
-        const db = new DatabaseSync(sqlitePath);
-        db.exec(`
-      CREATE TABLE task_runs (
-        task_id TEXT PRIMARY KEY,
-        runtime TEXT NOT NULL,
-        source_id TEXT,
-        requester_session_key TEXT NOT NULL,
-        child_session_key TEXT,
-        parent_task_id TEXT,
-        agent_id TEXT,
-        run_id TEXT,
-        label TEXT,
-        task TEXT NOT NULL,
-        status TEXT NOT NULL,
-        delivery_status TEXT NOT NULL,
-        notify_policy TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        started_at INTEGER,
-        ended_at INTEGER,
-        last_event_at INTEGER,
-        cleanup_after INTEGER,
-        error TEXT,
-        progress_summary TEXT,
-        terminal_summary TEXT,
-        terminal_outcome TEXT
-      );
-    `);
-        db.exec(`
-      CREATE TABLE task_delivery_state (
-        task_id TEXT PRIMARY KEY,
-        requester_origin_json TEXT,
-        last_notified_event_at INTEGER
-      );
-    `);
-        db.prepare(`
-      INSERT INTO task_runs (
-        task_id,
-        runtime,
-        source_id,
-        requester_session_key,
-        child_session_key,
-        run_id,
-        task,
-        status,
-        delivery_status,
-        notify_policy,
-        created_at,
-        last_event_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-          "legacy-cron-task",
-          "cron",
-          "nightly-digest",
-          "",
-          "agent:main:cron:nightly-digest",
-          "legacy-cron-run",
-          "Nightly digest",
-          "running",
-          "not_applicable",
-          "silent",
-          100,
-          100,
-        );
-        db.close();
-
-        resetTaskRegistryForTests({ persist: false });
-
-        expect(findTaskByRunId("legacy-cron-run")).toMatchObject({
-          taskId: "legacy-cron-task",
-          ownerKey: "system:cron:nightly-digest",
-          scopeKind: "system",
-          deliveryStatus: "not_applicable",
-          notifyPolicy: "silent",
-        });
-      },
-    );
-  });
-
-  it("keeps legacy requester_session_key rows writable after restore", async () => {
-    await withOpenClawTestState(
-      { layout: "state-only", prefix: "openclaw-task-store-legacy-write-" },
-      async () => {
-        const sqlitePath = resolveTaskRegistrySqlitePath(process.env);
-        mkdirSync(path.dirname(sqlitePath), { recursive: true });
-        const { DatabaseSync } = requireNodeSqlite();
-        const db = new DatabaseSync(sqlitePath);
-        db.exec(`
-      CREATE TABLE task_runs (
-        task_id TEXT PRIMARY KEY,
-        runtime TEXT NOT NULL,
-        source_id TEXT,
-        requester_session_key TEXT NOT NULL,
-        child_session_key TEXT,
-        parent_task_id TEXT,
-        agent_id TEXT,
-        run_id TEXT,
-        label TEXT,
-        task TEXT NOT NULL,
-        status TEXT NOT NULL,
-        delivery_status TEXT NOT NULL,
-        notify_policy TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        started_at INTEGER,
-        ended_at INTEGER,
-        last_event_at INTEGER,
-        cleanup_after INTEGER,
-        error TEXT,
-        progress_summary TEXT,
-        terminal_summary TEXT,
-        terminal_outcome TEXT
-      );
-    `);
-        db.exec(`
-      CREATE TABLE task_delivery_state (
-        task_id TEXT PRIMARY KEY,
-        requester_origin_json TEXT,
-        last_notified_event_at INTEGER
-      );
-    `);
-        db.prepare(`
-      INSERT INTO task_runs (
-        task_id,
-        runtime,
-        requester_session_key,
-        run_id,
-        task,
-        status,
-        delivery_status,
-        notify_policy,
-        created_at,
-        last_event_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-          "legacy-session-task",
-          "acp",
-          "agent:main:main",
-          "legacy-session-run",
-          "Legacy session task",
-          "running",
-          "pending",
-          "done_only",
-          100,
-          100,
-        );
-        db.close();
-
-        resetTaskRegistryForTests({ persist: false });
-
-        expect(
-          markTaskLostById({
-            taskId: "legacy-session-task",
-            endedAt: 200,
-            lastEventAt: 200,
-            error: "session missing",
-          }),
-        ).toMatchObject({
-          taskId: "legacy-session-task",
-          status: "lost",
-          error: "session missing",
-        });
-        expect(findTaskByRunId("legacy-session-run")).toMatchObject({
-          taskId: "legacy-session-task",
-          status: "lost",
-          error: "session missing",
-        });
       },
     );
   });

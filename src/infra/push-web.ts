@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import path from "node:path";
-import { resolveStateDir } from "../config/paths.js";
-import { createAsyncLock, tryReadJson, writeJson } from "./json-files.js";
+import type { OpenClawStateDatabaseOptions } from "../state/openclaw-state-db.js";
+import {
+  readOpenClawStateKvJson,
+  writeOpenClawStateKvJson,
+  type OpenClawStateJsonValue,
+} from "../state/openclaw-state-kv.js";
+import { createAsyncLock } from "./json-files.js";
 
 // --- Types ---
 
@@ -13,11 +17,11 @@ type WebPushSubscription = {
   updatedAtMs: number;
 };
 
-type WebPushRegistrationState = {
+export type WebPushRegistrationState = {
   subscriptionsByEndpointHash: Record<string, WebPushSubscription>;
 };
 
-type VapidKeyPair = {
+export type VapidKeyPair = {
   publicKey: string;
   privateKey: string;
   subject: string;
@@ -32,8 +36,9 @@ type WebPushSendResult = {
 
 // --- Constants ---
 
-const WEB_PUSH_STATE_FILENAME = "push/web-push-subscriptions.json";
-const VAPID_KEYS_FILENAME = "push/vapid-keys.json";
+const WEB_PUSH_SCOPE = "push.web";
+const WEB_PUSH_SUBSCRIPTIONS_KEY = "subscriptions";
+const WEB_PUSH_VAPID_KEY = "vapid-keys";
 const MAX_ENDPOINT_LENGTH = 2048;
 const MAX_KEY_LENGTH = 512;
 const DEFAULT_VAPID_SUBJECT = "mailto:openclaw@localhost";
@@ -54,14 +59,8 @@ async function loadWebPushRuntime(): Promise<WebPushRuntime> {
 
 // --- Helpers ---
 
-function resolveWebPushStatePath(baseDir?: string): string {
-  const root = baseDir ?? resolveStateDir();
-  return path.join(root, WEB_PUSH_STATE_FILENAME);
-}
-
-function resolveVapidKeysPath(baseDir?: string): string {
-  const root = baseDir ?? resolveStateDir();
-  return path.join(root, VAPID_KEYS_FILENAME);
+function sqliteOptionsForBaseDir(baseDir: string | undefined): OpenClawStateDatabaseOptions {
+  return baseDir ? { env: { ...process.env, OPENCLAW_STATE_DIR: baseDir } } : {};
 }
 
 function hashEndpoint(endpoint: string): string {
@@ -87,14 +86,37 @@ function isValidKey(key: string): boolean {
 // --- State persistence ---
 
 async function loadState(baseDir?: string): Promise<WebPushRegistrationState> {
-  const filePath = resolveWebPushStatePath(baseDir);
-  const state = await tryReadJson<WebPushRegistrationState>(filePath);
+  const state = readOpenClawStateKvJson(
+    WEB_PUSH_SCOPE,
+    WEB_PUSH_SUBSCRIPTIONS_KEY,
+    sqliteOptionsForBaseDir(baseDir),
+  ) as WebPushRegistrationState | undefined;
   return state ?? { subscriptionsByEndpointHash: {} };
 }
 
 async function persistState(state: WebPushRegistrationState, baseDir?: string): Promise<void> {
-  const filePath = resolveWebPushStatePath(baseDir);
-  await writeJson(filePath, state, { trailingNewline: true });
+  writeOpenClawStateKvJson<OpenClawStateJsonValue>(
+    WEB_PUSH_SCOPE,
+    WEB_PUSH_SUBSCRIPTIONS_KEY,
+    state as unknown as OpenClawStateJsonValue,
+    sqliteOptionsForBaseDir(baseDir),
+  );
+}
+
+export async function writeWebPushRegistrationStateSnapshot(
+  state: WebPushRegistrationState,
+  baseDir?: string,
+): Promise<void> {
+  await persistState(state, baseDir);
+}
+
+export function writeWebPushVapidKeysSnapshot(keys: VapidKeyPair, baseDir?: string): void {
+  writeOpenClawStateKvJson<OpenClawStateJsonValue>(
+    WEB_PUSH_SCOPE,
+    WEB_PUSH_VAPID_KEY,
+    keys as unknown as OpenClawStateJsonValue,
+    sqliteOptionsForBaseDir(baseDir),
+  );
 }
 
 // --- VAPID keys ---
@@ -115,13 +137,16 @@ export async function resolveVapidKeys(baseDir?: string): Promise<VapidKeyPair> 
   // Fall back to persisted keys, generating on first use under a lock to
   // prevent concurrent bootstraps from writing different keypairs.
   return await withLock(async () => {
-    const filePath = resolveVapidKeysPath(baseDir);
-    const existing = await tryReadJson<VapidKeyPair>(filePath);
+    const existing = readOpenClawStateKvJson(
+      WEB_PUSH_SCOPE,
+      WEB_PUSH_VAPID_KEY,
+      sqliteOptionsForBaseDir(baseDir),
+    ) as VapidKeyPair | undefined;
     if (existing?.publicKey && existing?.privateKey) {
       return {
         publicKey: existing.publicKey,
         privateKey: existing.privateKey,
-        // Env var always wins so operators can change subject without deleting vapid-keys.json.
+        // Env var always wins so operators can change subject without touching persisted keys.
         subject: resolveVapidSubjectFromEnv(),
       };
     }
@@ -133,7 +158,12 @@ export async function resolveVapidKeys(baseDir?: string): Promise<VapidKeyPair> 
       privateKey: keys.privateKey,
       subject: resolveVapidSubjectFromEnv(),
     };
-    await writeJson(filePath, pair, { trailingNewline: true });
+    writeOpenClawStateKvJson<OpenClawStateJsonValue>(
+      WEB_PUSH_SCOPE,
+      WEB_PUSH_VAPID_KEY,
+      pair as unknown as OpenClawStateJsonValue,
+      sqliteOptionsForBaseDir(baseDir),
+    );
     return pair;
   });
 }

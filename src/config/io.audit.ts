@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { redactToolPayloadText } from "../logging/redact.js";
+import { createCorePluginStateSyncKeyedStore } from "../plugin-state/plugin-state-store.js";
 import { resolveStateDir } from "./paths.js";
 
 const CONFIG_AUDIT_ARGV_CAP = 8;
@@ -71,14 +73,14 @@ function parseFlagName(arg: string): string | null {
   return (eq === -1 ? arg : arg.slice(0, eq)).toLowerCase();
 }
 
-// Redacts CLI argv before it lands in the persistent config-audit log.
+// Redacts CLI argv before it lands in persistent SQLite config-audit state.
 // Layers, applied per element:
 //  1. `--flag=value` form for any name matching the explicit list or the
 //     suffix heuristic — mask the value half.
 //  2. value following a bare `--flag` form — emit `***` instead of the
 //     next arg, even if it starts with `-`. Command parsers accept
 //     dash-leading values for required options, and this persistent audit
-//     log should fail closed.
+//     state should fail closed.
 //  3. fall back to redactToolPayloadText for everything else, which catches
 //     `KEY=VALUE` env-style assignments, raw token shapes (sk-, ghp_, xox*,
 //     gsk_, AIza*, npm_, Telegram bot tokens, PEM blocks, Bearer headers,
@@ -131,7 +133,10 @@ export function snapshotConfigAuditProcessInfo(): ConfigAuditProcessInfo {
   };
 }
 
-const CONFIG_AUDIT_LOG_FILENAME = "config-audit.jsonl";
+export const CONFIG_AUDIT_OWNER_ID = "core:config";
+export const CONFIG_AUDIT_NAMESPACE = "audit";
+export const CONFIG_AUDIT_MAX_ENTRIES = 50_000;
+export const CONFIG_AUDIT_STORE_LABEL = "SQLite core:config/audit state";
 
 export type ConfigWriteAuditResult = "rename" | "copy-fallback" | "failed" | "rejected";
 
@@ -266,23 +271,6 @@ type ConfigWriteAuditRecordBase = Omit<
   nextBytes: number;
 };
 
-type ConfigAuditFs = {
-  promises: {
-    mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<unknown>;
-    appendFile(
-      path: string,
-      data: string,
-      options?: { encoding?: BufferEncoding; mode?: number },
-    ): Promise<unknown>;
-  };
-  mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): unknown;
-  appendFileSync(
-    path: string,
-    data: string,
-    options?: { encoding?: BufferEncoding; mode?: number },
-  ): unknown;
-};
-
 function normalizeAuditLabel(value: string | undefined): string | null {
   if (typeof value !== "string") {
     return null;
@@ -302,10 +290,6 @@ function resolveConfigAuditProcessInfo(
     };
   }
   return snapshotConfigAuditProcessInfo();
-}
-
-export function resolveConfigAuditLogPath(env: NodeJS.ProcessEnv, homedir: () => string): string {
-  return path.join(resolveStateDir(env, homedir), "logs", CONFIG_AUDIT_LOG_FILENAME);
 }
 
 export function formatConfigOverwriteLogMessage(params: {
@@ -417,7 +401,7 @@ export function finalizeConfigWriteAuditRecord(params: {
 }
 
 type ConfigAuditAppendContext = {
-  fs: ConfigAuditFs;
+  fs: unknown;
   env: NodeJS.ProcessEnv;
   homedir: () => string;
 };
@@ -438,15 +422,38 @@ function resolveConfigAuditAppendRecord(params: ConfigAuditAppendParams): Config
   return record as ConfigAuditRecord;
 }
 
+function resolveConfigAuditStoreEnv(params: {
+  env: NodeJS.ProcessEnv;
+  homedir: () => string;
+}): NodeJS.ProcessEnv {
+  return {
+    ...params.env,
+    OPENCLAW_STATE_DIR: resolveStateDir(params.env, params.homedir),
+  };
+}
+
+function openConfigAuditStore(env: NodeJS.ProcessEnv) {
+  return createCorePluginStateSyncKeyedStore<ConfigAuditRecord>({
+    ownerId: CONFIG_AUDIT_OWNER_ID,
+    namespace: CONFIG_AUDIT_NAMESPACE,
+    maxEntries: CONFIG_AUDIT_MAX_ENTRIES,
+    env,
+  });
+}
+
+function configAuditEntryKey(record: ConfigAuditRecord): string {
+  return `${record.ts}:${record.event}:${randomUUID()}`;
+}
+
+function toStoredConfigAuditRecord(record: ConfigAuditRecord): ConfigAuditRecord {
+  return JSON.parse(JSON.stringify(record)) as ConfigAuditRecord;
+}
+
 export async function appendConfigAuditRecord(params: ConfigAuditAppendParams): Promise<void> {
   try {
-    const auditPath = resolveConfigAuditLogPath(params.env, params.homedir);
-    const record = resolveConfigAuditAppendRecord(params);
-    await params.fs.promises.mkdir(path.dirname(auditPath), { recursive: true, mode: 0o700 });
-    await params.fs.promises.appendFile(auditPath, `${JSON.stringify(record)}\n`, {
-      encoding: "utf-8",
-      mode: 0o600,
-    });
+    const record = toStoredConfigAuditRecord(resolveConfigAuditAppendRecord(params));
+    const env = resolveConfigAuditStoreEnv(params);
+    openConfigAuditStore(env).register(configAuditEntryKey(record), record);
   } catch {
     // best-effort
   }
@@ -454,14 +461,20 @@ export async function appendConfigAuditRecord(params: ConfigAuditAppendParams): 
 
 export function appendConfigAuditRecordSync(params: ConfigAuditAppendParams): void {
   try {
-    const auditPath = resolveConfigAuditLogPath(params.env, params.homedir);
-    const record = resolveConfigAuditAppendRecord(params);
-    params.fs.mkdirSync(path.dirname(auditPath), { recursive: true, mode: 0o700 });
-    params.fs.appendFileSync(auditPath, `${JSON.stringify(record)}\n`, {
-      encoding: "utf-8",
-      mode: 0o600,
-    });
+    const record = toStoredConfigAuditRecord(resolveConfigAuditAppendRecord(params));
+    const env = resolveConfigAuditStoreEnv(params);
+    openConfigAuditStore(env).register(configAuditEntryKey(record), record);
   } catch {
     // best-effort
   }
+}
+
+export function listConfigAuditRecordsForTests(params: {
+  env: NodeJS.ProcessEnv;
+  homedir: () => string;
+}): ConfigAuditRecord[] {
+  const env = resolveConfigAuditStoreEnv(params);
+  return openConfigAuditStore(env)
+    .entries()
+    .map((entry) => entry.value);
 }

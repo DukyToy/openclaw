@@ -17,6 +17,7 @@ import {
   type MemorySearchManager,
   type MemorySearchRuntimeDebug,
   type MemorySearchResult,
+  type MemorySessionTranscriptScope,
   type MemorySource,
   type MemorySyncProgressUpdate,
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
@@ -139,15 +140,15 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
   protected closed = false;
   protected dirty = false;
   protected sessionsDirty = false;
-  protected sessionsDirtyFiles = new Set<string>();
-  protected sessionPendingFiles = new Set<string>();
+  protected dirtySessionTranscripts = new Set<string>();
+  protected pendingSessionTranscripts = new Set<string>();
   protected sessionDeltas = new Map<
     string,
-    { lastSize: number; pendingBytes: number; pendingMessages: number }
+    { lastSize: number; lastMessages: number; pendingBytes: number; pendingMessages: number }
   >();
   private sessionWarm = new Set<string>();
   private syncing: Promise<void> | null = null;
-  private queuedSessionFiles = new Set<string>();
+  private queuedSessionTranscripts = new Set<string>();
   private queuedSessionSync: Promise<void> | null = null;
   private readonlyRecoveryAttempts = 0;
   private readonlyRecoverySuccesses = 0;
@@ -618,7 +619,7 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
   async sync(params?: {
     reason?: string;
     force?: boolean;
-    sessionFiles?: string[];
+    sessionTranscriptScopes?: MemorySessionTranscriptScope[];
     progress?: (update: MemorySyncProgressUpdate) => void;
   }): Promise<void> {
     if (this.closed) {
@@ -626,8 +627,9 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
     }
     await this.ensureProviderInitialized();
     if (this.syncing) {
-      if (params?.sessionFiles?.some((sessionFile) => sessionFile.trim().length > 0)) {
-        return this.enqueueTargetedSessionSync(params.sessionFiles);
+      const targetedSessionTranscripts = this.resolveQueuedSessionTranscripts(params);
+      if (targetedSessionTranscripts.length > 0) {
+        return this.enqueueTargetedSessionSync(targetedSessionTranscripts);
       }
       return this.syncing;
     }
@@ -637,19 +639,21 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
     return this.syncing ?? Promise.resolve();
   }
 
-  private enqueueTargetedSessionSync(sessionFiles?: string[]): Promise<void> {
+  private enqueueTargetedSessionSync(
+    sessionTranscriptScopes?: MemorySessionTranscriptScope[],
+  ): Promise<void> {
     return enqueueMemoryTargetedSessionSync(
       {
         isClosed: () => this.closed,
         getSyncing: () => this.syncing,
-        getQueuedSessionFiles: () => this.queuedSessionFiles,
+        getQueuedSessionTranscripts: () => this.queuedSessionTranscripts,
         getQueuedSessionSync: () => this.queuedSessionSync,
         setQueuedSessionSync: (value) => {
           this.queuedSessionSync = value;
         },
         sync: async (params) => await this.sync(params),
       },
-      sessionFiles,
+      sessionTranscriptScopes,
     );
   }
 
@@ -664,7 +668,7 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
   private async runSyncWithReadonlyRecovery(params?: {
     reason?: string;
     force?: boolean;
-    sessionFiles?: string[];
+    sessionTranscriptScopes?: MemorySessionTranscriptScope[];
     progress?: (update: MemorySyncProgressUpdate) => void;
   }): Promise<void> {
     const getClosed = () => this.closed;
@@ -731,6 +735,20 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
       readMeta: () => this.readMeta() ?? undefined,
     };
     await runMemorySyncWithReadonlyRecovery(state, params);
+  }
+
+  private resolveQueuedSessionTranscripts(params?: {
+    sessionTranscriptScopes?: MemorySessionTranscriptScope[];
+  }): MemorySessionTranscriptScope[] {
+    const targets = new Map<string, MemorySessionTranscriptScope>();
+    for (const scope of params?.sessionTranscriptScopes ?? []) {
+      const agentId = scope.agentId.trim();
+      const sessionId = scope.sessionId.trim();
+      if (agentId && sessionId) {
+        targets.set(`${agentId}\0${sessionId}`, { agentId, sessionId });
+      }
+    }
+    return Array.from(targets.values());
   }
 
   async readFile(params: {

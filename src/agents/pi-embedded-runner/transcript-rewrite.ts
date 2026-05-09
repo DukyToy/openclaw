@@ -1,5 +1,3 @@
-import type { AgentMessage } from "@mariozechner/pi-agent-core";
-import { SessionManager } from "@mariozechner/pi-coding-agent";
 import type {
   TranscriptRewriteReplacement,
   TranscriptRewriteRequest,
@@ -7,21 +5,17 @@ import type {
 } from "../../context-engine/types.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { emitSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
+import type { AgentMessage } from "../agent-core-contract.js";
 import { getRawSessionAppendMessage } from "../session-raw-append-message.js";
+import type { SessionManager } from "../transcript/session-manager-contract.js";
 import {
-  acquireSessionWriteLock,
-  type SessionWriteLockAcquireTimeoutConfig,
-  resolveSessionWriteLockAcquireTimeoutMs,
-} from "../session-write-lock.js";
+  persistTranscriptStateMutationForSession,
+  readTranscriptStateForSession,
+  type TranscriptState,
+} from "../transcript/transcript-state.js";
 import { log } from "./logger.js";
-import {
-  persistTranscriptStateMutation,
-  readTranscriptFileState,
-  type TranscriptFileState,
-} from "./transcript-file-state.js";
 
-type SessionManagerLike = ReturnType<typeof SessionManager.open>;
-type SessionBranchEntry = ReturnType<SessionManagerLike["getBranch"]>[number];
+type SessionBranchEntry = ReturnType<SessionManager["getBranch"]>[number];
 
 function estimateMessageBytes(message: AgentMessage): number {
   return Buffer.byteLength(JSON.stringify(message), "utf8");
@@ -38,10 +32,10 @@ function remapEntryId(
 }
 
 function appendBranchEntry(params: {
-  sessionManager: SessionManagerLike;
+  sessionManager: SessionManager;
   entry: SessionBranchEntry;
   rewrittenEntryIds: ReadonlyMap<string, string>;
-  appendMessage: SessionManagerLike["appendMessage"];
+  appendMessage: SessionManager["appendMessage"];
 }): string {
   const { sessionManager, entry, rewrittenEntryIds, appendMessage } = params;
   if (entry.type === "message") {
@@ -94,7 +88,7 @@ function appendBranchEntry(params: {
 }
 
 function appendTranscriptStateBranchEntry(params: {
-  state: TranscriptFileState;
+  state: TranscriptState;
   entry: SessionBranchEntry;
   rewrittenEntryIds: ReadonlyMap<string, string>;
 }): SessionBranchEntry {
@@ -150,7 +144,7 @@ function appendTranscriptStateBranchEntry(params: {
  * from the first rewritten message's parent and re-appending the suffix.
  */
 export function rewriteTranscriptEntriesInSessionManager(params: {
-  sessionManager: SessionManagerLike;
+  sessionManager: SessionManager;
   replacements: TranscriptRewriteReplacement[];
 }): TranscriptRewriteResult {
   const replacementsById = new Map(
@@ -250,7 +244,7 @@ export function rewriteTranscriptEntriesInSessionManager(params: {
 }
 
 export function rewriteTranscriptEntriesInState(params: {
-  state: TranscriptFileState;
+  state: TranscriptState;
   replacements: TranscriptRewriteReplacement[];
 }): TranscriptRewriteResult & { appendedEntries: SessionBranchEntry[] } {
   const replacementsById = new Map(
@@ -352,35 +346,35 @@ export function rewriteTranscriptEntriesInState(params: {
 }
 
 /**
- * Open a transcript file, rewrite message entries on the active branch, and
- * emit a transcript update when the active branch changed.
+ * Rewrite message entries on the active SQLite transcript branch and emit a
+ * transcript update when the active branch changed.
  */
-export async function rewriteTranscriptEntriesInSessionFile(params: {
-  sessionFile: string;
-  sessionId?: string;
+export async function rewriteTranscriptEntriesInSqliteTranscript(params: {
+  agentId: string;
+  sessionId: string;
   sessionKey?: string;
   request: TranscriptRewriteRequest;
-  config?: SessionWriteLockAcquireTimeoutConfig;
+  config?: unknown;
 }): Promise<TranscriptRewriteResult> {
-  let sessionLock: Awaited<ReturnType<typeof acquireSessionWriteLock>> | undefined;
   try {
-    sessionLock = await acquireSessionWriteLock({
-      sessionFile: params.sessionFile,
-      timeoutMs: resolveSessionWriteLockAcquireTimeoutMs(params.config),
+    const state = await readTranscriptStateForSession({
+      agentId: params.agentId,
+      sessionId: params.sessionId,
     });
-    const state = await readTranscriptFileState(params.sessionFile);
     const result = rewriteTranscriptEntriesInState({
       state,
       replacements: params.request.replacements,
     });
     if (result.changed) {
-      await persistTranscriptStateMutation({
-        sessionFile: params.sessionFile,
+      await persistTranscriptStateMutationForSession({
+        agentId: params.agentId,
+        sessionId: params.sessionId,
         state,
         appendedEntries: result.appendedEntries,
       });
       emitSessionTranscriptUpdate({
-        sessionFile: params.sessionFile,
+        agentId: params.agentId,
+        sessionId: params.sessionId,
         sessionKey: params.sessionKey,
       });
       log.info(
@@ -400,7 +394,5 @@ export async function rewriteTranscriptEntriesInSessionFile(params: {
       rewrittenEntries: 0,
       reason,
     };
-  } finally {
-    await sessionLock?.release();
   }
 }

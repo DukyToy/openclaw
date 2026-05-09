@@ -52,8 +52,8 @@
     "target": "消息生命周期重构"
   },
   {
-    "source": "ACP lifecycle refactor",
-    "target": "ACP 生命周期重构"
+    "source": "Refactoring",
+    "target": "重构"
   },
   {
     "source": "Channel message API",
@@ -818,5 +818,13 @@
   {
     "source": "fs-safe Cleanup Plan",
     "target": "fs-safe Cleanup Plan"
+  },
+  {
+    "source": "Kysely best practices",
+    "target": "Kysely 最佳实践"
+  },
+  {
+    "source": "Database-first state refactor",
+    "target": "数据库优先状态重构"
   }
 ]

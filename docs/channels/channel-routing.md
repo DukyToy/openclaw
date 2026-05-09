@@ -128,17 +128,21 @@ Example:
 
 ## Session storage
 
-Session stores live under the state directory (default `~/.openclaw`):
+Canonical session metadata lives in the shared state database:
 
-- `~/.openclaw/agents/<agentId>/sessions/sessions.json`
+- `~/.openclaw/state/openclaw.sqlite`
 - JSONL transcripts live alongside the store
 
-You can override the store path via `session.store` and `{agentId}` templating.
+Legacy `sessions.json` indexes are imported by `openclaw doctor --fix` and
+removed after SQLite has the rows. Custom offline repair stores can still use an
+explicit `--store` path, but per-agent runtime metadata should go through the
+shared state database. Startup does not import or rewrite legacy session
+indexes.
 
-Gateway and ACP session discovery also scans disk-backed agent stores under the
-default `agents/` root and under templated `session.store` roots. Discovered
-stores must stay inside that resolved agent root and use a regular
-`sessions.json` file. Symlinks and out-of-root paths are ignored.
+Gateway and ACP session discovery reads per-agent SQLite metadata and scans
+disk-backed transcripts under the default `agents/` root. Discovered transcript
+files must stay inside that resolved agent root. Symlinks and out-of-root paths
+are ignored.
 
 ## WebChat behavior
 

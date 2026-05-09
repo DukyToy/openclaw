@@ -22,9 +22,9 @@ const prepareProviderRuntimeAuthMock = vi.fn();
 const registerProviderStreamForModelMock = vi.fn();
 const diagDebugMock = vi.fn();
 
-vi.mock("@mariozechner/pi-ai", async () => {
+vi.mock("./pi-ai-contract.js", async () => {
   const original =
-    await vi.importActual<typeof import("@mariozechner/pi-ai")>("@mariozechner/pi-ai");
+    await vi.importActual<typeof import("./pi-ai-contract.js")>("./pi-ai-contract.js");
   return {
     ...original,
     streamSimple: (...args: unknown[]) => streamSimpleMock(...args),
@@ -38,9 +38,19 @@ vi.mock("node:fs/promises", () => ({
   readFile: (...args: unknown[]) => readFileMock(...args),
 }));
 
-vi.mock("@mariozechner/pi-coding-agent", () => ({
+vi.mock("../config/sessions/transcript-store.sqlite.js", () => ({
+  resolveSqliteSessionTranscriptScope: () => ({ agentId: "main", sessionId: "session-1" }),
+  loadSqliteSessionTranscriptEvents: () =>
+    (parseSessionEntriesMock() as unknown[]).map((event, seq) => ({
+      seq,
+      event,
+      createdAt: seq + 1,
+    })),
+}));
+
+vi.mock("./transcript/session-transcript-contract.js", () => ({
   buildSessionContext: (...args: unknown[]) => buildSessionContextMock(...args),
-  generateSummary: vi.fn(async () => "summary"),
+  CURRENT_SESSION_VERSION: 3,
   migrateSessionEntries: (...args: unknown[]) => migrateSessionEntriesMock(...args),
   parseSessionEntries: (...args: unknown[]) => parseSessionEntriesMock(...args),
 }));
@@ -102,7 +112,6 @@ const DEFAULT_MODEL = "claude-sonnet-4-6";
 const DEFAULT_PROVIDER = "anthropic";
 const DEFAULT_REASONING_LEVEL = "off";
 const DEFAULT_SESSION_KEY = "agent:main:main";
-const DEFAULT_STORE_PATH = "/tmp/sessions.json";
 const DEFAULT_QUESTION = "What changed?";
 const MATH_QUESTION = "What is 17 * 19?";
 const MATH_ANSWER = "323";
@@ -129,7 +138,6 @@ function makeAsyncEvents(events: unknown[]) {
 function createSessionEntry(overrides: Partial<SessionEntry> = {}): SessionEntry {
   return {
     sessionId: "session-1",
-    sessionFile: "session-1.jsonl",
     updatedAt: Date.now(),
     ...overrides,
   };
@@ -399,7 +407,6 @@ describe("runBtwSideQuestion", () => {
       sessionEntry: createSessionEntry(),
       sessionStore: {},
       sessionKey: DEFAULT_SESSION_KEY,
-      storePath: DEFAULT_STORE_PATH,
       resolvedThinkLevel: "low",
       resolvedReasoningLevel: DEFAULT_REASONING_LEVEL,
       blockReplyChunking: {

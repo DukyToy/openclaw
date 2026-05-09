@@ -2,29 +2,32 @@ import { describe, expect, it } from "vitest";
 import { resolveMemorySessionSyncPlan } from "./manager-session-sync-state.js";
 
 describe("memory session sync state", () => {
-  it("tracks active paths and bulk hashes for full scans", () => {
+  it("tracks active source keys and bulk hashes for full scans", () => {
     const plan = resolveMemorySessionSyncPlan({
       needsFullReindex: false,
-      files: ["/tmp/a.jsonl", "/tmp/b.jsonl"],
-      targetSessionFiles: null,
-      sessionsDirtyFiles: new Set(),
-      existingRows: [
-        { path: "sessions/a.jsonl", hash: "hash-a" },
-        { path: "sessions/b.jsonl", hash: "hash-b" },
+      files: [
+        { agentId: "main", sessionId: "a" },
+        { agentId: "main", sessionId: "b" },
       ],
-      sessionPathForFile: (file) => `sessions/${file.split("/").at(-1)}`,
+      targetSessionTranscriptKeys: null,
+      dirtySessionTranscripts: new Set(),
+      existingRows: [
+        { path: "sessions/main/a", hash: "hash-a" },
+        { path: "sessions/main/b", hash: "hash-b" },
+      ],
+      sessionSourceKeyForTranscript: (scope) => `sessions/${scope.agentId}/${scope.sessionId}`,
     });
 
     expect(plan.indexAll).toBe(true);
-    expect(plan.activePaths).toEqual(new Set(["sessions/a.jsonl", "sessions/b.jsonl"]));
+    expect(plan.activePaths).toEqual(new Set(["sessions/main/a", "sessions/main/b"]));
     expect(plan.existingRows).toEqual([
-      { path: "sessions/a.jsonl", hash: "hash-a" },
-      { path: "sessions/b.jsonl", hash: "hash-b" },
+      { path: "sessions/main/a", hash: "hash-a" },
+      { path: "sessions/main/b", hash: "hash-b" },
     ]);
     expect(plan.existingHashes).toEqual(
       new Map([
-        ["sessions/a.jsonl", "hash-a"],
-        ["sessions/b.jsonl", "hash-b"],
+        ["sessions/main/a", "hash-a"],
+        ["sessions/main/b", "hash-b"],
       ]),
     );
   });
@@ -32,14 +35,14 @@ describe("memory session sync state", () => {
   it("treats targeted session syncs as refresh-only and skips unrelated pruning", () => {
     const plan = resolveMemorySessionSyncPlan({
       needsFullReindex: false,
-      files: ["/tmp/targeted-first.jsonl"],
-      targetSessionFiles: new Set(["/tmp/targeted-first.jsonl"]),
-      sessionsDirtyFiles: new Set(["/tmp/targeted-first.jsonl"]),
+      files: [{ agentId: "main", sessionId: "targeted-first" }],
+      targetSessionTranscriptKeys: new Set(["main\0targeted-first"]),
+      dirtySessionTranscripts: new Set(["main\0targeted-first"]),
       existingRows: [
-        { path: "sessions/targeted-first.jsonl", hash: "hash-first" },
-        { path: "sessions/targeted-second.jsonl", hash: "hash-second" },
+        { path: "sessions/main/targeted-first", hash: "hash-first" },
+        { path: "sessions/main/targeted-second", hash: "hash-second" },
       ],
-      sessionPathForFile: (file) => `sessions/${file.split("/").at(-1)}`,
+      sessionSourceKeyForTranscript: (scope) => `sessions/${scope.agentId}/${scope.sessionId}`,
     });
 
     expect(plan.indexAll).toBe(true);
@@ -51,14 +54,14 @@ describe("memory session sync state", () => {
   it("keeps dirty-only incremental mode when no targeted sync is requested", () => {
     const plan = resolveMemorySessionSyncPlan({
       needsFullReindex: false,
-      files: ["/tmp/incremental.jsonl"],
-      targetSessionFiles: null,
-      sessionsDirtyFiles: new Set(["/tmp/incremental.jsonl"]),
+      files: [{ agentId: "main", sessionId: "incremental" }],
+      targetSessionTranscriptKeys: null,
+      dirtySessionTranscripts: new Set(["main\0incremental"]),
       existingRows: [],
-      sessionPathForFile: (file) => `sessions/${file.split("/").at(-1)}`,
+      sessionSourceKeyForTranscript: (scope) => `sessions/${scope.agentId}/${scope.sessionId}`,
     });
 
     expect(plan.indexAll).toBe(false);
-    expect(plan.activePaths).toEqual(new Set(["sessions/incremental.jsonl"]));
+    expect(plan.activePaths).toEqual(new Set(["sessions/main/incremental"]));
   });
 });

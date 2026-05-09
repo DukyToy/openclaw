@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@mariozechner/pi-agent-core";
+import type { AgentMessage } from "openclaw/plugin-sdk/agent-core";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   applyExtraParamsToAgentMock,
@@ -34,8 +34,7 @@ let onSessionTranscriptUpdate: typeof import("../../sessions/transcript-events.j
 
 const TEST_SESSION_ID = "session-1";
 const TEST_SESSION_KEY = "agent:main:session-1";
-const TEST_SESSION_FILE = "/tmp/session.jsonl";
-const TEST_WORKSPACE_DIR = "/tmp";
+const TEST_WORKSPACE_DIR = "/tmp/openclaw-compact-hooks-workspace";
 const TEST_CUSTOM_INSTRUCTIONS = "focus on decisions";
 type SessionHookEvent = {
   type?: string;
@@ -45,7 +44,7 @@ type SessionHookEvent = {
 };
 type PostCompactionSyncParams = {
   reason: string;
-  sessionFiles: string[];
+  sessionTranscriptScopes: Array<{ agentId: string; sessionId: string }>;
 };
 type PostCompactionSync = (params?: unknown) => Promise<void>;
 type Deferred<T> = {
@@ -90,7 +89,6 @@ function wrappedCompactionArgs(overrides: Record<string, unknown> = {}) {
   return {
     sessionId: TEST_SESSION_ID,
     sessionKey: TEST_SESSION_KEY,
-    sessionFile: TEST_SESSION_FILE,
     workspaceDir: TEST_WORKSPACE_DIR,
     customInstructions: TEST_CUSTOM_INSTRUCTIONS,
     enqueue: async <T>(task: () => Promise<T> | T) => await task(),
@@ -134,7 +132,6 @@ async function runCompactionHooks(params: { sessionKey?: string; messageProvider
     messageCountAfter: 1,
     tokensAfter: 10,
     compactedCount: 1,
-    sessionFile: TEST_SESSION_FILE,
     summaryLength: "summary".length,
     tokensBefore: 120,
     firstKeptEntryId: "entry-1",
@@ -183,7 +180,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
 
     await compactEmbeddedPiSessionDirect({
       sessionId: "session-1",
-      sessionFile: "/tmp/session.jsonl",
       workspaceDir: "/tmp/workspace",
     });
 
@@ -205,7 +201,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
 
     await compactEmbeddedPiSessionDirect({
       sessionId: "session-1",
-      sessionFile: "/tmp/session.jsonl",
       workspaceDir: "/tmp/workspace",
       allowGatewaySubagentBinding: true,
     });
@@ -222,7 +217,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
       sessionId: "session-1",
       sessionKey: "agent:main:main",
       sandboxSessionKey: "agent:main:telegram:default:direct:12345",
-      sessionFile: "/tmp/session.jsonl",
       workspaceDir: "/tmp/workspace",
     });
 
@@ -294,7 +288,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
   it("preserves full sender identity when building compaction tools", async () => {
     await compactEmbeddedPiSessionDirect({
       sessionId: "session-1",
-      sessionFile: "/tmp/session.jsonl",
       workspaceDir: "/tmp/workspace",
       senderId: "sender-1",
       senderName: "Alice",
@@ -309,6 +302,63 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
         senderUsername: "alice_u",
         senderE164: "+15551234567",
       }),
+    );
+  });
+
+  it("uses the session model fallback chain when implicit compaction fails", async () => {
+    resolveModelMock.mockImplementation((provider = "openai", modelId = "fake") => ({
+      model: { provider, api: "responses", id: modelId, input: [] },
+      error: null,
+      authStorage: { setRuntimeApiKey: vi.fn() },
+      modelRegistry: {},
+    }));
+    sessionCompactImpl
+      .mockRejectedValueOnce(
+        Object.assign(
+          new Error(
+            "400 The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
+          ),
+          { status: 400 },
+        ),
+      )
+      .mockResolvedValueOnce({
+        summary: "fallback summary",
+        firstKeptEntryId: "entry-fallback",
+        tokensBefore: 120,
+        details: { ok: true },
+      });
+
+    const result = await compactEmbeddedPiSessionDirect({
+      sessionId: "session-1",
+      sessionKey: TEST_SESSION_KEY,
+      workspaceDir: "/tmp/workspace",
+      provider: "openai",
+      model: "gpt-primary",
+      config: {
+        agents: {
+          defaults: {
+            model: {
+              primary: "openai/gpt-primary",
+              fallbacks: ["anthropic/claude-fallback"],
+            },
+          },
+        },
+      } as never,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.result?.summary).toBe("fallback summary");
+    expect(resolveModelMock).toHaveBeenCalledWith(
+      "openai",
+      "gpt-primary",
+      expect.any(String),
+      expect.anything(),
+    );
+    expect(resolveModelMock).toHaveBeenCalledWith(
+      "anthropic",
+      "claude-fallback",
+      expect.any(String),
+      expect.anything(),
     );
   });
 
@@ -336,7 +386,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
     const result = await compactEmbeddedPiSessionDirect({
       sessionId: "session-1",
       sessionKey: TEST_SESSION_KEY,
-      sessionFile: "/tmp/session.jsonl",
       workspaceDir: "/tmp/workspace",
       provider: "openai",
       model: "gpt-primary",
@@ -408,7 +457,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
     const result = await compactEmbeddedPiSessionDirect({
       sessionId: "session-1",
       sessionKey: TEST_SESSION_KEY,
-      sessionFile: "/tmp/session.jsonl",
       workspaceDir: "/tmp/workspace",
       provider: "openai",
       model: "gpt-primary",
@@ -446,7 +494,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
     const result = await compactEmbeddedPiSessionDirect({
       sessionId: "session-1",
       sessionKey: TEST_SESSION_KEY,
-      sessionFile: "/tmp/session.jsonl",
       workspaceDir: "/tmp/workspace",
       provider: "openai",
       model: "gpt-primary",
@@ -492,7 +539,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
     const result = await compactEmbeddedPiSessionDirect({
       sessionId: "session-1",
       sessionKey: TEST_SESSION_KEY,
-      sessionFile: "/tmp/session.jsonl",
       workspaceDir: "/tmp/workspace",
       provider: "openai",
       model: "gpt-primary",
@@ -559,7 +605,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
         messageCount: 1,
         tokenCount: 10,
         compactedCount: 1,
-        sessionFile: "/tmp/session.jsonl",
       },
       expect.objectContaining({ sessionKey: "agent:main:session-1", messageProvider: "telegram" }),
     );
@@ -637,7 +682,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
       messageCountAfter: 1,
       tokensAfter: 10,
       compactedCount: 1,
-      sessionFile: "/tmp/session.jsonl",
       onHookMessages,
     });
 
@@ -660,13 +704,15 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
 
     try {
       await compactTesting.runPostCompactionSideEffects({
+        agentId: "main",
+        sessionId: TEST_SESSION_ID,
         sessionKey: "agent:main:session-1",
-        sessionFile: "  /tmp/session.jsonl  ",
       });
 
       expect(listener).toHaveBeenCalledTimes(1);
       expect(listener).toHaveBeenCalledWith({
-        sessionFile: "/tmp/session.jsonl",
+        agentId: "main",
+        sessionId: TEST_SESSION_ID,
         sessionKey: "agent:main:session-1",
       });
     } finally {
@@ -682,7 +728,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
     rotateTranscriptAfterCompactionMock.mockResolvedValueOnce({
       rotated: true,
       sessionId: "rotated-session",
-      sessionFile: "/tmp/rotated-session.jsonl",
       leafId: "rotated-leaf",
     });
 
@@ -690,7 +735,6 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
       const result = await compactEmbeddedPiSessionDirect({
         sessionId: "session-1",
         sessionKey: TEST_SESSION_KEY,
-        sessionFile: "/tmp/session.jsonl",
         workspaceDir: "/tmp/workspace",
         config: {
           agents: {
@@ -707,13 +751,14 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
       expect(result.ok).toBe(true);
       expect(listener).toHaveBeenCalledTimes(1);
       expect(listener).toHaveBeenCalledWith({
-        sessionFile: "/tmp/rotated-session.jsonl",
+        agentId: "main",
+        sessionId: "rotated-session",
         sessionKey: TEST_SESSION_KEY,
       });
       expect(sync).toHaveBeenCalledTimes(1);
       expect(sync).toHaveBeenCalledWith({
         reason: "post-compaction",
-        sessionFiles: ["/tmp/rotated-session.jsonl"],
+        sessionTranscriptScopes: [{ agentId: "main", sessionId: "rotated-session" }],
       });
     } finally {
       cleanup();
@@ -781,14 +826,12 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
 
     await compactTesting.runPostCompactionSideEffects({
       config: compactionConfig("await"),
+      agentId: "main",
+      sessionId: TEST_SESSION_ID,
       sessionKey: TEST_SESSION_KEY,
-      sessionFile: TEST_SESSION_FILE,
     });
 
-    expect(resolveSessionAgentIdMock).toHaveBeenCalledWith({
-      sessionKey: TEST_SESSION_KEY,
-      config: expect.any(Object),
-    });
+    expect(resolveSessionAgentIdMock).not.toHaveBeenCalled();
     expect(getMemorySearchManagerMock).not.toHaveBeenCalled();
     expect(sync).not.toHaveBeenCalled();
   });
@@ -805,8 +848,9 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
 
     const resultPromise = compactTesting.runPostCompactionSideEffects({
       config: compactionConfig("await"),
+      agentId: "main",
+      sessionId: TEST_SESSION_ID,
       sessionKey: TEST_SESSION_KEY,
-      sessionFile: TEST_SESSION_FILE,
     });
 
     void resultPromise.then(() => {
@@ -814,7 +858,7 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
     });
     await expect(syncStarted.promise).resolves.toEqual({
       reason: "post-compaction",
-      sessionFiles: [TEST_SESSION_FILE],
+      sessionTranscriptScopes: [{ agentId: "main", sessionId: TEST_SESSION_ID }],
     });
     expect(settled).toBe(false);
     syncRelease.resolve(undefined);
@@ -828,8 +872,9 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
 
     await compactTesting.runPostCompactionSideEffects({
       config: compactionConfig("off"),
+      agentId: "main",
+      sessionId: TEST_SESSION_ID,
       sessionKey: TEST_SESSION_KEY,
-      sessionFile: TEST_SESSION_FILE,
     });
 
     expect(resolveSessionAgentIdMock).not.toHaveBeenCalled();
@@ -853,8 +898,9 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
 
     const resultPromise = compactTesting.runPostCompactionSideEffects({
       config: compactionConfig("async"),
+      agentId: "main",
+      sessionId: TEST_SESSION_ID,
       sessionKey: TEST_SESSION_KEY,
-      sessionFile: TEST_SESSION_FILE,
     });
 
     await managerRequested.promise;
@@ -868,7 +914,7 @@ describe("compactEmbeddedPiSessionDirect hooks", () => {
     managerGate.resolve({ manager: { sync } });
     await expect(syncStarted.promise).resolves.toEqual({
       reason: "post-compaction",
-      sessionFiles: [TEST_SESSION_FILE],
+      sessionTranscriptScopes: [{ agentId: "main", sessionId: TEST_SESSION_ID }],
     });
   });
 
@@ -1118,7 +1164,7 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
     expect(result.compacted).toBe(true);
 
     expect(hookRunner.runBeforeCompaction).toHaveBeenCalledWith(
-      { messageCount: -1, sessionFile: TEST_SESSION_FILE },
+      { messageCount: -1 },
       expect.objectContaining({
         sessionKey: TEST_SESSION_KEY,
         messageProvider: "telegram",
@@ -1129,7 +1175,6 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
         messageCount: -1,
         compactedCount: -1,
         tokenCount: 50,
-        sessionFile: TEST_SESSION_FILE,
       },
       expect.objectContaining({
         sessionKey: TEST_SESSION_KEY,
@@ -1141,7 +1186,6 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
   it("passes the rotated session id to engine-owned after_compaction hooks", async () => {
     hookRunner.hasHooks.mockReturnValue(true);
     const rotatedSessionId = "rotated-session";
-    const rotatedSessionFile = "/tmp/rotated-session.jsonl";
     contextEngineCompactMock.mockResolvedValue({
       ok: true,
       compacted: true,
@@ -1152,7 +1196,6 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
         tokensBefore: 120,
         tokensAfter: 50,
         sessionId: rotatedSessionId,
-        sessionFile: rotatedSessionFile,
       },
     } as never);
 
@@ -1160,9 +1203,7 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
 
     expect(result.ok).toBe(true);
     expect(hookRunner.runAfterCompaction).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionFile: rotatedSessionFile,
-      }),
+      expect.any(Object),
       expect.objectContaining({
         sessionId: rotatedSessionId,
         sessionKey: TEST_SESSION_KEY,
@@ -1179,7 +1220,6 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
     try {
       const result = await compactEmbeddedPiSession(
         wrappedCompactionArgs({
-          sessionFile: `  ${TEST_SESSION_FILE}  `,
           config: compactionConfig("await"),
         }),
       );
@@ -1187,12 +1227,13 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
       expect(result.ok).toBe(true);
       expect(listener).toHaveBeenCalledTimes(1);
       expect(listener).toHaveBeenCalledWith({
-        sessionFile: TEST_SESSION_FILE,
+        agentId: "main",
+        sessionId: "session-1",
         sessionKey: TEST_SESSION_KEY,
       });
       expect(sync).toHaveBeenCalledWith({
         reason: "post-compaction",
-        sessionFiles: [TEST_SESSION_FILE],
+        sessionTranscriptScopes: [{ agentId: "main", sessionId: TEST_SESSION_ID }],
       });
     } finally {
       cleanup();
@@ -1217,7 +1258,7 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
     expect(maintain).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionKey: TEST_SESSION_KEY,
-        sessionFile: TEST_SESSION_FILE,
+        transcriptScope: { agentId: "main", sessionId: TEST_SESSION_ID },
         runtimeContext: expect.objectContaining({
           workspaceDir: TEST_WORKSPACE_DIR,
         }),
@@ -1356,7 +1397,6 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
       rewrittenEntries: 0,
     }));
     const delegatedSessionId = "delegated-session";
-    const delegatedSessionFile = "/tmp/delegated-session.jsonl";
     resolveContextEngineMock.mockResolvedValue({
       info: { ownsCompaction: false },
       compact: contextEngineCompactMock,
@@ -1372,7 +1412,6 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
         tokensBefore: 120,
         tokensAfter: 50,
         sessionId: delegatedSessionId,
-        sessionFile: delegatedSessionFile,
       },
     } as never);
 
@@ -1392,11 +1431,10 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
 
     expect(result.ok).toBe(true);
     expect(result.result?.sessionId).toBe(delegatedSessionId);
-    expect(result.result?.sessionFile).toBe(delegatedSessionFile);
     expect(maintain).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: delegatedSessionId,
-        sessionFile: delegatedSessionFile,
+        transcriptScope: { agentId: "main", sessionId: delegatedSessionId },
       }),
     );
   });
@@ -1422,7 +1460,6 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
         tokensBefore: 120,
         tokensAfter: 50,
         sessionId: TEST_SESSION_ID,
-        sessionFile: TEST_SESSION_FILE,
       },
     } as never);
     const result = await compactEmbeddedPiSession(
@@ -1442,11 +1479,10 @@ describe("compactEmbeddedPiSession hooks (ownsCompaction engine)", () => {
     expect(result.ok).toBe(true);
     expect(rotateTranscriptAfterCompactionMock).not.toHaveBeenCalled();
     expect(result.result?.sessionId).toBeUndefined();
-    expect(result.result?.sessionFile).toBeUndefined();
     expect(maintain).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: TEST_SESSION_ID,
-        sessionFile: TEST_SESSION_FILE,
+        transcriptScope: { agentId: "main", sessionId: TEST_SESSION_ID },
       }),
     );
   });

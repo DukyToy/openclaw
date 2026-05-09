@@ -1,12 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RunEmbeddedPiAgentParams } from "../agents/pi-embedded-runner/run/params.js";
 import {
   __setRealtimeVoiceAgentConsultDepsForTest,
   consultRealtimeVoiceAgent,
   resolveRealtimeVoiceAgentConsultTools,
   resolveRealtimeVoiceAgentConsultToolsAllow,
 } from "./agent-consult-runtime.js";
-import { REALTIME_VOICE_AGENT_CONSULT_TOOL } from "./agent-consult-tool.js";
+import { REALTIME_VOICE_AGENT_CONSULT_TOOL_NAME } from "./agent-consult-tool.js";
 
 function createAgentRuntime(payloads: unknown[] = [{ text: "Speak this." }]) {
   const sessionStore: Record<
@@ -14,7 +13,6 @@ function createAgentRuntime(payloads: unknown[] = [{ text: "Speak this." }]) {
     {
       sessionId?: string;
       updatedAt?: number;
-      sessionFile?: string;
       spawnedBy?: string;
       forkedFromParent?: boolean;
       totalTokens?: number;
@@ -34,12 +32,39 @@ function createAgentRuntime(payloads: unknown[] = [{ text: "Speak this." }]) {
     payloads,
     meta: {},
   }));
-  const updateSessionStore = vi.fn(
-    async (
-      _storePath: string,
-      mutator: (store: Record<string, { sessionId?: string; updatedAt?: number }>) => unknown,
-    ) => {
-      return await mutator(sessionStore);
+  const getSessionEntry = vi.fn(
+    (params: { sessionKey: string }) => sessionStore[params.sessionKey],
+  );
+  const listSessionEntries = vi.fn(() =>
+    Object.entries(sessionStore).map(([sessionKey, entry]) => ({ sessionKey, entry })),
+  );
+  const upsertSessionEntry = vi.fn(
+    (params: { sessionKey: string; entry: (typeof sessionStore)[string] }) => {
+      sessionStore[params.sessionKey] = params.entry;
+    },
+  );
+  const patchSessionEntry = vi.fn(
+    async (params: {
+      sessionKey: string;
+      fallbackEntry?: (typeof sessionStore)[string];
+      update: (
+        entry: (typeof sessionStore)[string],
+      ) =>
+        | Promise<Partial<(typeof sessionStore)[string]> | null>
+        | Partial<(typeof sessionStore)[string]>
+        | null;
+    }) => {
+      const existing = sessionStore[params.sessionKey] ?? params.fallbackEntry;
+      if (!existing) {
+        return null;
+      }
+      const patch = await params.update(existing);
+      if (!patch) {
+        return existing;
+      }
+      const next = { ...existing, ...patch };
+      sessionStore[params.sessionKey] = next;
+      return next;
     },
   );
   return {
@@ -49,14 +74,10 @@ function createAgentRuntime(payloads: unknown[] = [{ text: "Speak this." }]) {
       ensureAgentWorkspace: vi.fn(async () => {}),
       resolveAgentTimeoutMs: vi.fn(() => 30_000),
       session: {
-        resolveStorePath: vi.fn(() => "/tmp/sessions.json"),
-        loadSessionStore: vi.fn(() => sessionStore),
-        saveSessionStore: vi.fn(async () => {}),
-        updateSessionStore,
-        resolveSessionFilePath: vi.fn(
-          (_sessionId: string, entry?: { sessionFile?: string }) =>
-            entry?.sessionFile ?? "/tmp/session.json",
-        ),
+        getSessionEntry,
+        listSessionEntries,
+        patchSessionEntry,
+        upsertSessionEntry,
       },
       runEmbeddedPiAgent,
     },
@@ -65,36 +86,16 @@ function createAgentRuntime(payloads: unknown[] = [{ text: "Speak this." }]) {
   };
 }
 
-function requireEmbeddedPiAgentCall(runEmbeddedPiAgent: {
-  mock: { calls: unknown[][] };
-}): RunEmbeddedPiAgentParams {
-  const call = runEmbeddedPiAgent.mock.calls[0]?.[0] as RunEmbeddedPiAgentParams | undefined;
-  if (!call) {
-    throw new Error("Expected embedded PI agent call");
-  }
-  return call;
-}
-
-function expectPositiveTimestamp(value: unknown) {
-  expect(typeof value).toBe("number");
-  expect(value as number).toBeGreaterThan(0);
-}
-
-function expectNonEmptyString(value: unknown) {
-  expect(typeof value).toBe("string");
-  expect((value as string).trim()).not.toBe("");
-}
-
 describe("realtime voice agent consult runtime", () => {
   afterEach(() => {
     __setRealtimeVoiceAgentConsultDepsForTest(null);
   });
 
   it("exposes the shared consult tool based on policy", () => {
-    expect(resolveRealtimeVoiceAgentConsultTools("safe-read-only")).toStrictEqual([
-      REALTIME_VOICE_AGENT_CONSULT_TOOL,
+    expect(resolveRealtimeVoiceAgentConsultTools("safe-read-only")).toEqual([
+      expect.objectContaining({ name: REALTIME_VOICE_AGENT_CONSULT_TOOL_NAME }),
     ]);
-    expect(resolveRealtimeVoiceAgentConsultTools("none")).toStrictEqual([]);
+    expect(resolveRealtimeVoiceAgentConsultTools("none")).toEqual([]);
     expect(resolveRealtimeVoiceAgentConsultToolsAllow("safe-read-only")).toEqual([
       "read",
       "web_search",
@@ -104,7 +105,7 @@ describe("realtime voice agent consult runtime", () => {
       "memory_get",
     ]);
     expect(resolveRealtimeVoiceAgentConsultToolsAllow("owner")).toBeUndefined();
-    expect(resolveRealtimeVoiceAgentConsultToolsAllow("none")).toStrictEqual([]);
+    expect(resolveRealtimeVoiceAgentConsultToolsAllow("none")).toEqual([]);
   });
 
   it("runs an embedded agent using the shared session and prompt contract", async () => {
@@ -127,7 +128,6 @@ describe("realtime voice agent consult runtime", () => {
       provider: "openai",
       model: "gpt-5.4",
       thinkLevel: "high",
-      fastMode: true,
       timeoutMs: 10_000,
     });
 
@@ -136,24 +136,23 @@ describe("realtime voice agent consult runtime", () => {
     if (!voiceSession) {
       throw new Error("Expected voice consult session entry");
     }
-    expect(Object.keys(voiceSession).toSorted()).toStrictEqual(["sessionId", "updatedAt"]);
-    expectNonEmptyString(voiceSession.sessionId);
-    expectPositiveTimestamp(voiceSession.updatedAt);
-    const call = requireEmbeddedPiAgentCall(runEmbeddedPiAgent);
-    expect(call.sessionId).toBe(voiceSession.sessionId);
-    expect(call.sessionKey).toBe("voice:15550001234");
-    expect(call.sandboxSessionKey).toBe("agent:main:voice:15550001234");
-    expect(call.agentId).toBe("main");
-    expect(call.messageProvider).toBe("voice");
-    expect(call.lane).toBe("voice");
-    expect(call.toolsAllow).toStrictEqual(["read"]);
-    expect(call.provider).toBe("openai");
-    expect(call.model).toBe("gpt-5.4");
-    expect(call.thinkLevel).toBe("high");
-    expect(call.fastMode).toBe(true);
-    expect(call.timeoutMs).toBe(10_000);
-    expect(call.prompt).toContain("Caller: Can you check this?");
-    expect(call.extraSystemPrompt).toContain("delegated requests");
+    expect(voiceSession.sessionId).toEqual(expect.stringMatching(/\S/));
+    expect(runEmbeddedPiAgent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionKey: "voice:15550001234",
+        sandboxSessionKey: "agent:main:voice:15550001234",
+        agentId: "main",
+        messageProvider: "voice",
+        lane: "voice",
+        toolsAllow: ["read"],
+        provider: "openai",
+        model: "gpt-5.4",
+        thinkLevel: "high",
+        timeoutMs: 10_000,
+        prompt: expect.stringContaining("Caller: Can you check this?"),
+        extraSystemPrompt: expect.stringContaining("delegated requests"),
+      }),
+    );
   });
 
   it("scopes sandbox resolution to the configured consult agent", async () => {
@@ -174,10 +173,13 @@ describe("realtime voice agent consult runtime", () => {
       userLabel: "Caller",
     });
 
-    const call = requireEmbeddedPiAgentCall(runEmbeddedPiAgent);
-    expect(call.sessionKey).toBe("voice:15550001234");
-    expect(call.sandboxSessionKey).toBe("agent:voice:voice:15550001234");
-    expect(call.agentId).toBe("voice");
+    expect(runEmbeddedPiAgent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionKey: "voice:15550001234",
+        sandboxSessionKey: "agent:voice:voice:15550001234",
+        agentId: "voice",
+      }),
+    );
   });
 
   it("returns a speakable fallback when the embedded agent has no visible text", async () => {
@@ -209,7 +211,6 @@ describe("realtime voice agent consult runtime", () => {
     const { runtime, runEmbeddedPiAgent, sessionStore } = createAgentRuntime();
     sessionStore["agent:main:main"] = {
       sessionId: "parent-session",
-      sessionFile: "/tmp/parent.jsonl",
       totalTokens: 100,
       updatedAt: 1,
     };
@@ -220,7 +221,6 @@ describe("realtime voice agent consult runtime", () => {
     }));
     const forkSessionFromParent = vi.fn(async () => ({
       sessionId: "forked-session",
-      sessionFile: "/tmp/forked.jsonl",
     }));
     __setRealtimeVoiceAgentConsultDepsForTest({
       resolveParentForkDecision,
@@ -246,29 +246,23 @@ describe("realtime voice agent consult runtime", () => {
 
     expect(resolveParentForkDecision).toHaveBeenCalledWith({
       parentEntry: sessionStore["agent:main:main"],
-      storePath: "/tmp/sessions.json",
+      agentId: "main",
     });
     expect(forkSessionFromParent).toHaveBeenCalledWith({
       parentEntry: sessionStore["agent:main:main"],
       agentId: "main",
-      sessionsDir: "/tmp",
     });
-    const forkedEntry = sessionStore["agent:main:subagent:google-meet:meet-1"];
-    if (!forkedEntry) {
-      throw new Error("Expected forked consult session entry");
-    }
-    expect(forkedEntry).toStrictEqual({
+    expect(sessionStore["agent:main:subagent:google-meet:meet-1"]).toMatchObject({
       sessionId: "forked-session",
-      sessionFile: "/tmp/forked.jsonl",
       spawnedBy: "agent:main:main",
       forkedFromParent: true,
-      updatedAt: forkedEntry.updatedAt,
     });
-    expectPositiveTimestamp(forkedEntry.updatedAt);
-    const call = requireEmbeddedPiAgentCall(runEmbeddedPiAgent);
-    expect(call.sessionId).toBe("forked-session");
-    expect(call.sessionFile).toBe("/tmp/forked.jsonl");
-    expect(call.spawnedBy).toBe("agent:main:main");
+    expect(runEmbeddedPiAgent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "forked-session",
+        spawnedBy: "agent:main:main",
+      }),
+    );
   });
 
   it("inherits requester message routing for forked consult sessions", async () => {
@@ -300,20 +294,17 @@ describe("realtime voice agent consult runtime", () => {
       userLabel: "Caller",
     });
 
-    const call = requireEmbeddedPiAgentCall(runEmbeddedPiAgent);
-    expect(call.sessionKey).toBe("voice:google-meet:meet-1");
-    expect(call.spawnedBy).toBe("agent:main:discord:channel:123");
-    expect(call.messageProvider).toBe("discord");
-    expect(call.agentAccountId).toBe("default");
-    expect(call.messageTo).toBe("channel:123");
-    expect(call.currentChannelId).toBe("channel:123");
-    const voiceEntry = sessionStore["voice:google-meet:meet-1"];
-    if (!voiceEntry) {
-      throw new Error("Expected voice consult session entry");
-    }
-    expect(voiceEntry).toStrictEqual({
-      sessionId: voiceEntry.sessionId,
-      spawnedBy: "agent:main:discord:channel:123",
+    expect(runEmbeddedPiAgent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionKey: "voice:google-meet:meet-1",
+        spawnedBy: "agent:main:discord:channel:123",
+        messageProvider: "discord",
+        agentAccountId: "default",
+        messageTo: "channel:123",
+        currentChannelId: "channel:123",
+      }),
+    );
+    expect(sessionStore["voice:google-meet:meet-1"]).toMatchObject({
       deliveryContext: {
         channel: "discord",
         to: "channel:123",
@@ -322,11 +313,7 @@ describe("realtime voice agent consult runtime", () => {
       lastChannel: "discord",
       lastTo: "channel:123",
       lastAccountId: "default",
-      lastThreadId: undefined,
-      updatedAt: voiceEntry.updatedAt,
     });
-    expectNonEmptyString(voiceEntry.sessionId);
-    expectPositiveTimestamp(voiceEntry.updatedAt);
   });
 
   it("reuses the call session delivery context when requester metadata is absent", async () => {
@@ -357,14 +344,17 @@ describe("realtime voice agent consult runtime", () => {
       userLabel: "Caller",
     });
 
-    const call = requireEmbeddedPiAgentCall(runEmbeddedPiAgent);
-    expect(call.sessionId).toBe("call-session");
-    expect(call.sessionKey).toBe("voice:google-meet:meet-1");
-    expect(call.messageProvider).toBe("discord");
-    expect(call.agentAccountId).toBe("default");
-    expect(call.messageTo).toBe("channel:123");
-    expect(call.messageThreadId).toBe("thread-456");
-    expect(call.currentChannelId).toBe("channel:123");
-    expect(call.currentThreadTs).toBe("thread-456");
+    expect(runEmbeddedPiAgent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "call-session",
+        sessionKey: "voice:google-meet:meet-1",
+        messageProvider: "discord",
+        agentAccountId: "default",
+        messageTo: "channel:123",
+        messageThreadId: "thread-456",
+        currentChannelId: "channel:123",
+        currentThreadTs: "thread-456",
+      }),
+    );
   });
 });

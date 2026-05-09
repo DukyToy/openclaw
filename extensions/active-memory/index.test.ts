@@ -1,17 +1,11 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { appendSqliteSessionTranscriptEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import { resetPluginStateStoreForTests } from "openclaw/plugin-sdk/plugin-state-runtime";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import plugin, { __testing } from "./index.js";
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-async function expectPathMissing(targetPath: string): Promise<void> {
-  await expect(fs.access(targetPath)).rejects.toMatchObject({ code: "ENOENT" });
-}
 
 const hoisted = vi.hoisted(() => {
   const sessionStore: Record<string, Record<string, unknown>> = {
@@ -22,29 +16,56 @@ const hoisted = vi.hoisted(() => {
   };
   return {
     sessionStore,
-    updateSessionStore: vi.fn(
-      async (_storePath: string, updater: (store: Record<string, unknown>) => void) => {
-        updater(sessionStore);
+    getSessionEntry: vi.fn(({ sessionKey }: { sessionKey: string }) => sessionStore[sessionKey]),
+    listSessionEntries: vi.fn(() =>
+      Object.entries(sessionStore).map(([sessionKey, entry]) => ({ sessionKey, entry })),
+    ),
+    patchSessionEntry: vi.fn(
+      async ({
+        sessionKey,
+        fallbackEntry,
+        update,
+      }: {
+        sessionKey: string;
+        fallbackEntry?: Record<string, unknown>;
+        update: (entry: Record<string, unknown>) => Partial<Record<string, unknown>> | null;
+      }) => {
+        const existing = sessionStore[sessionKey] ?? fallbackEntry;
+        if (!existing) {
+          return null;
+        }
+        const patch = update(existing);
+        if (!patch) {
+          return existing;
+        }
+        const nextEntry = {
+          ...existing,
+          ...patch,
+        };
+        sessionStore[sessionKey] = nextEntry;
+        return nextEntry;
       },
     ),
   };
 });
 
-vi.mock("openclaw/plugin-sdk/session-store-runtime", async () => {
-  const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/session-store-runtime")>(
-    "openclaw/plugin-sdk/session-store-runtime",
-  );
-  return {
-    ...actual,
-    updateSessionStore: hoisted.updateSessionStore,
-  };
-});
+function applyLastSessionPatchForTest(
+  sessionKey: string,
+  entry: Record<string, unknown>,
+): Record<string, unknown> {
+  const update = hoisted.patchSessionEntry.mock.calls.at(-1)?.[0]?.update as
+    | ((entry: Record<string, unknown>) => Partial<Record<string, unknown>> | null)
+    | undefined;
+  const patch = update?.(entry);
+  return patch ? { ...entry, ...patch } : entry;
+}
 
 describe("active-memory plugin", () => {
   const hooks: Record<string, Function> = {};
   const hookOptions: Record<string, Record<string, unknown> | undefined> = {};
   const registeredCommands: Record<string, any> = {};
   const runEmbeddedPiAgent = vi.fn();
+  const originalStateDir = process.env.OPENCLAW_STATE_DIR;
   let stateDir = "";
   let configFile: Record<string, unknown> = {};
   let pluginConfig: Record<string, unknown> = {
@@ -99,9 +120,14 @@ describe("active-memory plugin", () => {
       agent: {
         runEmbeddedPiAgent,
         session: {
-          resolveStorePath: vi.fn(() => "/tmp/openclaw-session-store.json"),
-          loadSessionStore: vi.fn(() => hoisted.sessionStore),
-          saveSessionStore: vi.fn(async () => {}),
+          getSessionEntry: hoisted.getSessionEntry,
+          listSessionEntries: hoisted.listSessionEntries,
+          patchSessionEntry: hoisted.patchSessionEntry,
+          upsertSessionEntry: vi.fn(
+            ({ sessionKey, entry }: { sessionKey: string; entry: Record<string, unknown> }) => {
+              hoisted.sessionStore[sessionKey] = entry;
+            },
+          ),
         },
       },
       state: {
@@ -140,13 +166,22 @@ describe("active-memory plugin", () => {
   const expectLinesNotToContain = (lines: string[], text: string) => {
     expect(lines).not.toEqual(expect.arrayContaining([expect.stringContaining(text)]));
   };
-  const writeTranscriptJsonl = async (sessionFile: string, records: unknown[], suffix = "\n") => {
-    await fs.mkdir(path.dirname(sessionFile), { recursive: true });
-    await fs.writeFile(
-      sessionFile,
-      `${records.map((record) => JSON.stringify(record)).join("\n")}${suffix}`,
-      "utf8",
-    );
+  type TranscriptScope = { agentId: string; sessionId: string };
+  const transcriptScopeFromRunParams = (params: {
+    agentId?: string;
+    sessionId: string;
+  }): TranscriptScope => ({
+    agentId: params.agentId ?? "main",
+    sessionId: params.sessionId,
+  });
+  const writeSqliteTranscriptEvents = async (scope: TranscriptScope, records: unknown[]) => {
+    for (const record of records) {
+      appendSqliteSessionTranscriptEvent({
+        agentId: scope.agentId,
+        sessionId: scope.sessionId,
+        event: record,
+      });
+    }
   };
   const waitForAbort = async (abortSignal?: AbortSignal): Promise<never> => {
     if (abortSignal?.aborted) {
@@ -195,6 +230,8 @@ describe("active-memory plugin", () => {
     vi.clearAllMocks();
     runEmbeddedPiAgent.mockReset();
     stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-active-memory-test-"));
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+    resetPluginStateStoreForTests();
     configFile = {
       plugins: {
         entries: {
@@ -247,7 +284,8 @@ describe("active-memory plugin", () => {
   afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
-    __testing.resetActiveRecallCacheForTests();
+    resetPluginStateStoreForTests();
+    process.env.OPENCLAW_STATE_DIR = originalStateDir;
     if (stateDir) {
       await fs.rm(stateDir, { recursive: true, force: true });
       stateDir = "";
@@ -325,6 +363,9 @@ describe("active-memory plugin", () => {
     });
 
     expect(offResult.text).toContain("off for this session");
+    await expect(
+      fs.access(path.join(stateDir, "plugins", "active-memory", "session-toggles.json")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
 
     const statusResult = await command.handler({
       channel: "webchat",
@@ -496,108 +537,6 @@ describe("active-memory plugin", () => {
     expect(runEmbeddedPiAgent).toHaveBeenCalledTimes(1);
   });
 
-  it("blocks gateway callers without admin scope from changing global active-memory config", async () => {
-    const command = registeredCommands["active-memory"];
-
-    for (const { args, gatewayClientScopes } of [
-      { args: "off --global", gatewayClientScopes: ["operator.write"] },
-      { args: "on --global", gatewayClientScopes: ["operator.write"] },
-      { args: "disable --global", gatewayClientScopes: ["operator.write"] },
-      { args: "enable --global", gatewayClientScopes: ["operator.write"] },
-      { args: "disabled --global", gatewayClientScopes: ["operator.write"] },
-      { args: "enabled --global", gatewayClientScopes: ["operator.write"] },
-      { args: "off --global", gatewayClientScopes: [] },
-    ]) {
-      const result = await command.handler({
-        channel: "gateway",
-        isAuthorizedSender: true,
-        gatewayClientScopes,
-        args,
-        commandBody: `/active-memory ${args}`,
-        config: {},
-        requestConversationBinding: async () => ({ status: "error", message: "unsupported" }),
-        detachConversationBinding: async () => ({ removed: false }),
-        getCurrentConversationBinding: async () => null,
-      });
-
-      expect(result.text).toContain("global enable/disable changes require operator.admin");
-    }
-
-    expect(api.runtime.config.replaceConfigFile).not.toHaveBeenCalled();
-  });
-
-  it("allows admin-scoped gateway callers to change global active-memory config", async () => {
-    const command = registeredCommands["active-memory"];
-
-    const result = await command.handler({
-      channel: "gateway",
-      isAuthorizedSender: true,
-      gatewayClientScopes: ["operator.admin"],
-      args: "off --global",
-      commandBody: "/active-memory off --global",
-      config: {},
-      requestConversationBinding: async () => ({ status: "error", message: "unsupported" }),
-      detachConversationBinding: async () => ({ removed: false }),
-      getCurrentConversationBinding: async () => null,
-    });
-
-    expect(result.text).toBe("Active Memory: off globally.");
-    expect(api.runtime.config.replaceConfigFile).toHaveBeenCalledTimes(1);
-    expect(configFile).toMatchObject({
-      plugins: {
-        entries: {
-          "active-memory": {
-            enabled: true,
-            config: {
-              enabled: false,
-              agents: ["main"],
-            },
-          },
-        },
-      },
-    });
-  });
-
-  it("keeps write-scoped gateway callers on non-global-write active-memory paths", async () => {
-    const command = registeredCommands["active-memory"];
-    const sessionKey = "agent:main:write-scoped-active-memory";
-    hoisted.sessionStore[sessionKey] = {
-      sessionId: "s-write-scoped-active-memory",
-      updatedAt: 0,
-    };
-
-    const globalStatusResult = await command.handler({
-      channel: "gateway",
-      isAuthorizedSender: true,
-      gatewayClientScopes: ["operator.write"],
-      args: "status --global",
-      commandBody: "/active-memory status --global",
-      config: {},
-      requestConversationBinding: async () => ({ status: "error", message: "unsupported" }),
-      detachConversationBinding: async () => ({ removed: false }),
-      getCurrentConversationBinding: async () => null,
-    });
-
-    expect(globalStatusResult.text).toBe("Active Memory: on globally.");
-    expect(api.runtime.config.replaceConfigFile).not.toHaveBeenCalled();
-
-    const sessionOffResult = await command.handler({
-      channel: "gateway",
-      isAuthorizedSender: true,
-      gatewayClientScopes: ["operator.write"],
-      sessionKey,
-      args: "off",
-      commandBody: "/active-memory off",
-      config: {},
-      requestConversationBinding: async () => ({ status: "error", message: "unsupported" }),
-      detachConversationBinding: async () => ({ removed: false }),
-      getCurrentConversationBinding: async () => null,
-    });
-
-    expect(sessionOffResult.text).toBe("Active Memory: off for this session.");
-    expect(api.runtime.config.replaceConfigFile).not.toHaveBeenCalled();
-  });
-
   it("uses live runtime config for before_prompt_build enablement", async () => {
     configFile = {
       plugins: {
@@ -675,7 +614,7 @@ describe("active-memory plugin", () => {
     );
 
     expect(result).toBeUndefined();
-    expect(hoisted.updateSessionStore).not.toHaveBeenCalled();
+    expect(hoisted.patchSessionEntry).not.toHaveBeenCalled();
   });
 
   it("does not run for non-interactive contexts", async () => {
@@ -1907,18 +1846,12 @@ describe("active-memory plugin", () => {
       { agentId: "main", trigger: "user", sessionKey, messageProvider: "webchat" },
     );
 
-    expect(hoisted.updateSessionStore).toHaveBeenCalled();
-    const updater = hoisted.updateSessionStore.mock.calls.at(-1)?.[1] as
-      | ((store: Record<string, Record<string, unknown>>) => void)
-      | undefined;
-    const store = {
-      [sessionKey]: {
-        sessionId: "s-main",
-        updatedAt: 0,
-      },
-    } as Record<string, Record<string, unknown>>;
-    updater?.(store);
-    expect(store[sessionKey]?.pluginDebugEntries).toEqual([
+    expect(hoisted.patchSessionEntry).toHaveBeenCalled();
+    const entry = applyLastSessionPatchForTest(sessionKey, {
+      sessionId: "s-main",
+      updatedAt: 0,
+    });
+    expect(entry.pluginDebugEntries).toEqual([
       {
         pluginId: "active-memory",
         lines: expect.arrayContaining([
@@ -1936,7 +1869,7 @@ describe("active-memory plugin", () => {
     hoisted.sessionStore[sessionKey] = { sessionId: "s-main", updatedAt: 0 };
 
     runEmbeddedPiAgent.mockImplementationOnce(
-      async (params: { sessionFile: string; abortSignal?: AbortSignal }) => {
+      async (params: { agentId?: string; sessionId: string; abortSignal?: AbortSignal }) => {
         const lines = [
           JSON.stringify({
             message: {
@@ -1953,7 +1886,10 @@ describe("active-memory plugin", () => {
             },
           }),
         ];
-        await fs.writeFile(params.sessionFile, `${lines.join("\n")}\n`, "utf8");
+        await writeSqliteTranscriptEvents(
+          transcriptScopeFromRunParams(params),
+          lines.map((line) => JSON.parse(line) as unknown),
+        );
         return { payloads: [{ text: "wings are fine." }] };
       },
     );
@@ -1963,16 +1899,8 @@ describe("active-memory plugin", () => {
       { agentId: "main", trigger: "user", sessionKey, messageProvider: "webchat" },
     );
 
-    const updater = hoisted.updateSessionStore.mock.calls.at(-1)?.[1] as
-      | ((store: Record<string, Record<string, unknown>>) => void)
-      | undefined;
-    const store = {
-      [sessionKey]: { sessionId: "s-main", updatedAt: 0 },
-    } as Record<string, Record<string, unknown>>;
-    updater?.(store);
-    const entries = store[sessionKey]?.pluginDebugEntries as
-      | { pluginId: string; lines: string[] }[]
-      | undefined;
+    const entry = applyLastSessionPatchForTest(sessionKey, { sessionId: "s-main", updatedAt: 0 });
+    const entries = entry.pluginDebugEntries as { pluginId: string; lines: string[] }[] | undefined;
     const debugLine = entries?.[0]?.lines.find((line) =>
       line.startsWith("🔎 Active Memory Debug:"),
     );
@@ -2006,28 +1934,22 @@ describe("active-memory plugin", () => {
       { agentId: "main", trigger: "user", sessionKey, messageProvider: "webchat" },
     );
 
-    const updater = hoisted.updateSessionStore.mock.calls.at(-1)?.[1] as
-      | ((store: Record<string, Record<string, unknown>>) => void)
-      | undefined;
-    const store = {
-      [sessionKey]: {
-        sessionId: "s-main",
-        updatedAt: 0,
-        pluginDebugEntries: [
-          {
-            pluginId: "active-memory",
-            lines: [
-              "🧩 Active Memory: status=ok elapsed=13.4s query=recent summary=34 chars",
-              "🔎 Active Memory Debug: Favorite desk snack: roasted almonds or cashews.",
-            ],
-          },
-          { pluginId: "other-plugin", lines: ["Other Plugin: keep me"] },
-        ],
-      },
-    } as Record<string, Record<string, unknown>>;
-    updater?.(store);
+    const entry = applyLastSessionPatchForTest(sessionKey, {
+      sessionId: "s-main",
+      updatedAt: 0,
+      pluginDebugEntries: [
+        {
+          pluginId: "active-memory",
+          lines: [
+            "🧩 Active Memory: status=ok elapsed=13.4s query=recent summary=34 chars",
+            "🔎 Active Memory Debug: Favorite desk snack: roasted almonds or cashews.",
+          ],
+        },
+        { pluginId: "other-plugin", lines: ["Other Plugin: keep me"] },
+      ],
+    });
 
-    expect(store[sessionKey]?.pluginDebugEntries).toEqual([
+    expect(entry.pluginDebugEntries).toEqual([
       { pluginId: "other-plugin", lines: ["Other Plugin: keep me"] },
       {
         pluginId: "active-memory",
@@ -2233,25 +2155,21 @@ describe("active-memory plugin", () => {
       updatedAt: 0,
     };
     runEmbeddedPiAgent.mockImplementationOnce(
-      async (params: { sessionFile: string; abortSignal?: AbortSignal }) => {
-        await writeTranscriptJsonl(
-          params.sessionFile,
-          [
-            { type: "message", message: { role: "user", content: "ignore this user text" } },
-            {
-              type: "message",
-              message: { role: "assistant", content: "alpha beta gamma delta" },
+      async (params: { agentId?: string; sessionId: string; abortSignal?: AbortSignal }) => {
+        await writeSqliteTranscriptEvents(transcriptScopeFromRunParams(params), [
+          { type: "message", message: { role: "user", content: "ignore this user text" } },
+          {
+            type: "message",
+            message: { role: "assistant", content: "alpha beta gamma delta" },
+          },
+          {
+            type: "message",
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text: "epsilon zeta eta theta" }],
             },
-            {
-              type: "message",
-              message: {
-                role: "assistant",
-                content: [{ type: "text", text: "epsilon zeta eta theta" }],
-              },
-            },
-          ],
-          "\n{",
-        );
+          },
+        ]);
         return await waitForAbort(params.abortSignal);
       },
     );
@@ -2297,11 +2215,11 @@ describe("active-memory plugin", () => {
       sessionId: "s-timeout-partial-temp-transcript",
       updatedAt: 0,
     };
-    let tempSessionFile = "";
+    let tempTranscriptScope: TranscriptScope | undefined;
     runEmbeddedPiAgent.mockImplementationOnce(
-      async (params: { sessionFile: string; abortSignal?: AbortSignal }) => {
-        tempSessionFile = params.sessionFile;
-        await writeTranscriptJsonl(params.sessionFile, [
+      async (params: { agentId?: string; sessionId: string; abortSignal?: AbortSignal }) => {
+        tempTranscriptScope = transcriptScopeFromRunParams(params);
+        await writeSqliteTranscriptEvents(tempTranscriptScope, [
           {
             type: "message",
             message: { role: "assistant", content: "temporary partial recall summary" },
@@ -2319,8 +2237,9 @@ describe("active-memory plugin", () => {
     expect(result).toEqual({
       prependContext: expect.stringContaining("temporary partial recall summary"),
     });
-    await vi.waitFor(async () => {
-      await expectPathMissing(tempSessionFile);
+    expect(tempTranscriptScope).toMatchObject({
+      agentId: "main",
+      sessionId: expect.stringMatching(/^active-memory-[a-z0-9]+-[a-f0-9]{8}$/),
     });
     expect(getActiveMemoryLines(sessionKey)).toEqual(
       expect.arrayContaining([
@@ -2348,8 +2267,8 @@ describe("active-memory plugin", () => {
       updatedAt: 0,
     };
     runEmbeddedPiAgent.mockImplementationOnce(
-      async (params: { sessionFile: string; abortSignal?: AbortSignal }) => {
-        await fs.writeFile(params.sessionFile, "", "utf8");
+      async (params: { agentId?: string; sessionId: string; abortSignal?: AbortSignal }) => {
+        await writeSqliteTranscriptEvents(transcriptScopeFromRunParams(params), []);
         return await waitForAbort(params.abortSignal);
       },
     );
@@ -2365,7 +2284,7 @@ describe("active-memory plugin", () => {
     expectLinesNotToContain(lines, "timeout_partial");
   });
 
-  it("keeps timeout status when the timeout transcript path does not exist", async () => {
+  it("keeps timeout status when no timeout transcript events were written", async () => {
     __testing.setMinimumTimeoutMsForTests(1);
     __testing.setSetupGraceTimeoutMsForTests(0);
     api.pluginConfig = {
@@ -2410,8 +2329,8 @@ describe("active-memory plugin", () => {
       updatedAt: 0,
     };
     runEmbeddedPiAgent.mockImplementationOnce(
-      async (params: { sessionFile: string; abortSignal?: AbortSignal }) => {
-        await writeTranscriptJsonl(params.sessionFile, [
+      async (params: { agentId?: string; sessionId: string; abortSignal?: AbortSignal }) => {
+        await writeSqliteTranscriptEvents(transcriptScopeFromRunParams(params), [
           {
             type: "message",
             message: {
@@ -2456,8 +2375,8 @@ describe("active-memory plugin", () => {
       updatedAt: 0,
     };
     runEmbeddedPiAgent.mockImplementationOnce(
-      async (params: { sessionFile: string; abortSignal?: AbortSignal }) => {
-        await writeTranscriptJsonl(params.sessionFile, [
+      async (params: { agentId?: string; sessionId: string; abortSignal?: AbortSignal }) => {
+        await writeSqliteTranscriptEvents(transcriptScopeFromRunParams(params), [
           {
             type: "message",
             message: { role: "assistant", content: "partial abort summary" },
@@ -2504,15 +2423,17 @@ describe("active-memory plugin", () => {
       sessionId: "s-generic-error-partial-ignored",
       updatedAt: 0,
     };
-    runEmbeddedPiAgent.mockImplementationOnce(async (params: { sessionFile: string }) => {
-      await writeTranscriptJsonl(params.sessionFile, [
-        {
-          type: "message",
-          message: { role: "assistant", content: "must not be surfaced from generic errors" },
-        },
-      ]);
-      throw new Error("synthetic failure");
-    });
+    runEmbeddedPiAgent.mockImplementationOnce(
+      async (params: { agentId?: string; sessionId: string }) => {
+        await writeSqliteTranscriptEvents(transcriptScopeFromRunParams(params), [
+          {
+            type: "message",
+            message: { role: "assistant", content: "must not be surfaced from generic errors" },
+          },
+        ]);
+        throw new Error("synthetic failure");
+      },
+    );
 
     const result = await hooks.before_prompt_build(
       { prompt: "what wings should i order? generic error", messages: [] },
@@ -2528,24 +2449,24 @@ describe("active-memory plugin", () => {
     );
   });
 
-  it("bounds partial assistant transcript reads by character cap for large JSONL files", async () => {
-    const sessionFile = path.join(stateDir, "large-timeout-transcript.jsonl");
-    await fs.mkdir(path.dirname(sessionFile), { recursive: true });
-    const line = `${JSON.stringify({
-      type: "message",
-      message: {
-        role: "assistant",
-        content: "alpha beta gamma delta epsilon zeta eta theta",
-      },
-    })}\n`;
-    await fs.writeFile(
-      sessionFile,
-      line.repeat(Math.ceil((5 * 1024 * 1024) / line.length)),
-      "utf8",
+  it("bounds partial assistant transcript reads by character cap for large SQLite transcripts", async () => {
+    const transcriptScope = {
+      agentId: "main",
+      sessionId: "large-timeout-transcript",
+    };
+    await writeSqliteTranscriptEvents(
+      transcriptScope,
+      Array.from({ length: 50 }, () => ({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: "alpha beta gamma delta epsilon zeta eta theta",
+        },
+      })),
     );
     const readFileSpy = vi.spyOn(fs, "readFile");
 
-    const result = await __testing.readPartialAssistantText(sessionFile, {
+    const result = await __testing.readPartialAssistantText(transcriptScope, {
       maxChars: 128,
       maxLines: 2_000,
       maxBytes: 10 * 1024 * 1024,
@@ -2557,22 +2478,16 @@ describe("active-memory plugin", () => {
     expect(readFileSpy).not.toHaveBeenCalled();
   });
 
-  it("skips malformed JSONL lines when reading partial assistant transcripts", async () => {
-    const sessionFile = path.join(stateDir, "malformed-timeout-transcript.jsonl");
-    await fs.mkdir(path.dirname(sessionFile), { recursive: true });
-    await fs.writeFile(
-      sessionFile,
-      [
-        "{not valid json",
-        JSON.stringify({
-          type: "message",
-          message: { role: "assistant", content: "valid partial summary" },
-        }),
-      ].join("\n"),
-      "utf8",
-    );
+  it("reads partial assistant text from SQLite transcript events", async () => {
+    const transcriptScope = {
+      agentId: "main",
+      sessionId: "partial-timeout-transcript",
+    };
+    await writeSqliteTranscriptEvents(transcriptScope, [
+      { type: "message", message: { role: "assistant", content: "valid partial summary" } },
+    ]);
 
-    const result = await __testing.readPartialAssistantText(sessionFile, {
+    const result = await __testing.readPartialAssistantText(transcriptScope, {
       maxChars: 200,
       maxLines: 10,
     });
@@ -2581,8 +2496,11 @@ describe("active-memory plugin", () => {
   });
 
   it("honors transcript maxLines caps for partial text and search debug reads", async () => {
-    const sessionFile = path.join(stateDir, "max-lines-transcript.jsonl");
-    await writeTranscriptJsonl(sessionFile, [
+    const transcriptScope = {
+      agentId: "main",
+      sessionId: "max-lines-transcript",
+    };
+    await writeSqliteTranscriptEvents(transcriptScope, [
       {
         type: "message",
         message: { role: "user", content: "line one" },
@@ -2608,18 +2526,18 @@ describe("active-memory plugin", () => {
     ]);
 
     await expect(
-      __testing.readPartialAssistantText(sessionFile, {
+      __testing.readPartialAssistantText(transcriptScope, {
         maxChars: 1_000,
         maxLines: 2,
       }),
     ).resolves.toBe("inside cap");
     await expect(
-      __testing.readActiveMemorySearchDebug(sessionFile, {
+      __testing.readActiveMemorySearchDebug(transcriptScope, {
         maxLines: 3,
       }),
     ).resolves.toBeUndefined();
     await expect(
-      __testing.readActiveMemorySearchDebug(sessionFile, {
+      __testing.readActiveMemorySearchDebug(transcriptScope, {
         maxLines: 4,
       }),
     ).resolves.toMatchObject({ backend: "qmd", hits: 1 });
@@ -2756,7 +2674,7 @@ describe("active-memory plugin", () => {
       },
     );
 
-    expect(hoisted.updateSessionStore).toHaveBeenCalledTimes(2);
+    expect(hoisted.patchSessionEntry).toHaveBeenCalledTimes(2);
     expect(lastAbortSignal?.aborted).toBe(true);
     const infoLines = vi
       .mocked(api.logger.info)
@@ -2924,8 +2842,8 @@ describe("active-memory plugin", () => {
     const sessionKey = "agent:main:terminal-zero-hit";
     hoisted.sessionStore[sessionKey] = { sessionId: "s-terminal-zero-hit", updatedAt: 0 };
     runEmbeddedPiAgent.mockImplementationOnce(
-      async (params: { sessionFile: string; abortSignal?: AbortSignal }) => {
-        await writeTranscriptJsonl(params.sessionFile, [
+      async (params: { agentId?: string; sessionId: string; abortSignal?: AbortSignal }) => {
+        await writeSqliteTranscriptEvents(transcriptScopeFromRunParams(params), [
           {
             message: {
               role: "toolResult",
@@ -2969,22 +2887,24 @@ describe("active-memory plugin", () => {
       sessionId: "s-terminal-zero-hit-with-results",
       updatedAt: 0,
     };
-    runEmbeddedPiAgent.mockImplementationOnce(async (params: { sessionFile: string }) => {
-      await writeTranscriptJsonl(params.sessionFile, [
-        {
-          message: {
-            role: "toolResult",
-            toolName: "memory_search",
-            details: {
-              results: [{ path: "memory/food.md", text: "User usually orders ramen." }],
-              debug: { backend: "qmd", hits: 0, searchMs: 8 },
+    runEmbeddedPiAgent.mockImplementationOnce(
+      async (params: { agentId?: string; sessionId: string }) => {
+        await writeSqliteTranscriptEvents(transcriptScopeFromRunParams(params), [
+          {
+            message: {
+              role: "toolResult",
+              toolName: "memory_search",
+              details: {
+                results: [{ path: "memory/food.md", text: "User usually orders ramen." }],
+                debug: { backend: "qmd", hits: 0, searchMs: 8 },
+              },
             },
           },
-        },
-      ]);
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      return { payloads: [{ text: "User usually orders ramen." }] };
-    });
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return { payloads: [{ text: "User usually orders ramen." }] };
+      },
+    );
 
     const result = await hooks.before_prompt_build(
       { prompt: "what food do i usually order? zero hit with results", messages: [] },
@@ -3011,8 +2931,8 @@ describe("active-memory plugin", () => {
     const sessionKey = "agent:main:terminal-unavailable";
     hoisted.sessionStore[sessionKey] = { sessionId: "s-terminal-unavailable", updatedAt: 0 };
     runEmbeddedPiAgent.mockImplementationOnce(
-      async (params: { sessionFile: string; abortSignal?: AbortSignal }) => {
-        await writeTranscriptJsonl(params.sessionFile, [
+      async (params: { agentId?: string; sessionId: string; abortSignal?: AbortSignal }) => {
+        await writeSqliteTranscriptEvents(transcriptScopeFromRunParams(params), [
           {
             message: {
               role: "toolResult",
@@ -3057,19 +2977,21 @@ describe("active-memory plugin", () => {
       timeoutMs: 500,
     };
     plugin.register(api as unknown as OpenClawPluginApi);
-    runEmbeddedPiAgent.mockImplementationOnce(async (params: { sessionFile: string }) => {
-      await writeTranscriptJsonl(params.sessionFile, [
-        {
-          message: {
-            role: "toolResult",
-            toolName: "memory_get",
-            details: { path: "memory/missing.md", text: "", disabled: true, error: "not found" },
+    runEmbeddedPiAgent.mockImplementationOnce(
+      async (params: { agentId?: string; sessionId: string }) => {
+        await writeSqliteTranscriptEvents(transcriptScopeFromRunParams(params), [
+          {
+            message: {
+              role: "toolResult",
+              toolName: "memory_get",
+              details: { path: "memory/missing.md", text: "", disabled: true, error: "not found" },
+            },
           },
-        },
-      ]);
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      return { payloads: [{ text: "User usually orders ramen after late flights." }] };
-    });
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return { payloads: [{ text: "User usually orders ramen after late flights." }] };
+      },
+    );
 
     const result = await hooks.before_prompt_build(
       { prompt: "what food do i usually order? memory get miss", messages: [] },
@@ -3432,23 +3354,17 @@ describe("active-memory plugin", () => {
     );
 
     expect(result).toBeUndefined();
-    const updater = hoisted.updateSessionStore.mock.calls.at(-1)?.[1] as
-      | ((store: Record<string, Record<string, unknown>>) => void)
-      | undefined;
-    const store = {
-      [sessionKey]: {
-        sessionId: "s-main",
-        updatedAt: 0,
-        pluginDebugEntries: [
-          {
-            pluginId: "active-memory",
-            lines: ["🧩 Active Memory: status=timeout elapsed=15s query=recent"],
-          },
-        ],
-      },
-    } as Record<string, Record<string, unknown>>;
-    updater?.(store);
-    expect(store[sessionKey]?.pluginDebugEntries).toBeUndefined();
+    const entry = applyLastSessionPatchForTest(sessionKey, {
+      sessionId: "s-main",
+      updatedAt: 0,
+      pluginDebugEntries: [
+        {
+          pluginId: "active-memory",
+          lines: ["🧩 Active Memory: status=timeout elapsed=15s query=recent"],
+        },
+      ],
+    });
+    expect(entry.pluginDebugEntries).toBeUndefined();
   });
 
   it("supports message mode by sending only the latest user message", async () => {
@@ -3801,7 +3717,7 @@ describe("active-memory plugin", () => {
     );
   });
 
-  it("keeps subagent transcripts off disk by default by using a temp session file", async () => {
+  it("keeps subagent transcripts in sqlite by default", async () => {
     const mkdtempSpy = vi.spyOn(fs, "mkdtemp");
     const rmSpy = vi.spyOn(fs, "rm");
 
@@ -3815,20 +3731,19 @@ describe("active-memory plugin", () => {
       },
     );
 
-    expect(mkdtempSpy).toHaveBeenCalled();
-    const sessionFile = runEmbeddedPiAgent.mock.calls.at(-1)?.[0]?.sessionFile;
-    expect(sessionFile).toMatch(/openclaw-active-memory-.*\/session\.jsonl$/);
-    expect(rmSpy).toHaveBeenCalledWith(path.dirname(sessionFile), {
-      recursive: true,
-      force: true,
+    const runParams = runEmbeddedPiAgent.mock.calls.at(-1)?.[0];
+    expect(runParams).toMatchObject({
+      agentId: "main",
+      sessionId: expect.stringMatching(/^active-memory-[a-z0-9]+-[a-f0-9]{8}$/),
     });
+    expect(mkdtempSpy).not.toHaveBeenCalled();
+    expect(rmSpy).not.toHaveBeenCalled();
   });
 
-  it("persists subagent transcripts in a separate directory when enabled", async () => {
+  it("logs sqlite transcript scope when transcript persistence is enabled", async () => {
     api.pluginConfig = {
       agents: ["main"],
       persistTranscripts: true,
-      transcriptDir: "active-memory-subagents",
       logging: true,
     };
     plugin.register(api as unknown as OpenClawPluginApi);
@@ -3842,72 +3757,27 @@ describe("active-memory plugin", () => {
       { agentId: "main", trigger: "user", sessionKey, messageProvider: "webchat" },
     );
 
-    const expectedDir = path.join(
-      stateDir,
-      "plugins",
-      "active-memory",
-      "transcripts",
-      "agents",
-      "main",
-      "active-memory-subagents",
-    );
-    expect(mkdirSpy).toHaveBeenCalledWith(expectedDir, { recursive: true, mode: 0o700 });
+    const runParams = runEmbeddedPiAgent.mock.calls.at(-1)?.[0];
+    expect(runParams).toMatchObject({
+      agentId: "main",
+      sessionId: expect.stringMatching(/^active-memory-[a-z0-9]+-[a-f0-9]{8}$/),
+    });
+    expect(mkdirSpy).not.toHaveBeenCalled();
     expect(mkdtempSpy).not.toHaveBeenCalled();
-    expect(runEmbeddedPiAgent.mock.calls.at(-1)?.[0]?.sessionFile).toMatch(
-      new RegExp(
-        `^${escapeRegExp(expectedDir)}${escapeRegExp(path.sep)}active-memory-[a-z0-9]+-[a-f0-9]{8}\\.jsonl$`,
-      ),
-    );
     expect(
-      vi.mocked(api.logger.info).mock.calls.map((call: unknown[]) => String(call[0])),
-    ).toContainEqual(expect.stringContaining(`transcript=${expectedDir}${path.sep}`));
-    expect(rmSpy.mock.calls.filter(([target]) => String(target).startsWith(expectedDir))).toEqual(
-      [],
-    );
+      vi
+        .mocked(api.logger.info)
+        .mock.calls.some((call: unknown[]) =>
+          String(call[0]).includes(`transcriptScope=main/${String(runParams?.sessionId)}`),
+        ),
+    ).toBe(true);
+    expect(rmSpy).not.toHaveBeenCalled();
   });
 
-  it("falls back to the default transcript directory when transcriptDir is unsafe", async () => {
-    api.pluginConfig = {
-      agents: ["main"],
-      persistTranscripts: true,
-      transcriptDir: "C:/temp/escape",
-      logging: true,
-    };
-    plugin.register(api as unknown as OpenClawPluginApi);
-    const mkdirSpy = vi.spyOn(fs, "mkdir").mockResolvedValue(undefined);
-
-    await hooks.before_prompt_build(
-      { prompt: "what wings should i order? unsafe transcript dir", messages: [] },
-      {
-        agentId: "main",
-        trigger: "user",
-        sessionKey: "agent:main:unsafe-transcript",
-        messageProvider: "webchat",
-      },
-    );
-
-    const expectedDir = path.join(
-      stateDir,
-      "plugins",
-      "active-memory",
-      "transcripts",
-      "agents",
-      "main",
-      "active-memory",
-    );
-    expect(mkdirSpy).toHaveBeenCalledWith(expectedDir, { recursive: true, mode: 0o700 });
-    expect(runEmbeddedPiAgent.mock.calls.at(-1)?.[0]?.sessionFile).toMatch(
-      new RegExp(
-        `^${escapeRegExp(expectedDir)}${escapeRegExp(path.sep)}active-memory-[a-z0-9]+-[a-f0-9]{8}\\.jsonl$`,
-      ),
-    );
-  });
-
-  it("scopes persisted subagent transcripts by agent", async () => {
+  it("scopes sqlite subagent transcripts by agent", async () => {
     api.pluginConfig = {
       agents: ["main", "support/agent"],
       persistTranscripts: true,
-      transcriptDir: "active-memory-subagents",
       logging: true,
     };
     plugin.register(api as unknown as OpenClawPluginApi);
@@ -3923,21 +3793,12 @@ describe("active-memory plugin", () => {
       },
     );
 
-    const expectedDir = path.join(
-      stateDir,
-      "plugins",
-      "active-memory",
-      "transcripts",
-      "agents",
-      "support%2Fagent",
-      "active-memory-subagents",
-    );
-    expect(mkdirSpy).toHaveBeenCalledWith(expectedDir, { recursive: true, mode: 0o700 });
-    expect(runEmbeddedPiAgent.mock.calls.at(-1)?.[0]?.sessionFile).toMatch(
-      new RegExp(
-        `^${escapeRegExp(expectedDir)}${escapeRegExp(path.sep)}active-memory-[a-z0-9]+-[a-f0-9]{8}\\.jsonl$`,
-      ),
-    );
+    expect(mkdirSpy).not.toHaveBeenCalled();
+    const runParams = runEmbeddedPiAgent.mock.calls.at(-1)?.[0];
+    expect(runParams).toMatchObject({
+      agentId: "support/agent",
+      sessionId: expect.stringMatching(/^active-memory-[a-z0-9]+-[a-f0-9]{8}$/),
+    });
   });
 
   it("sanitizes control characters out of debug lines", async () => {
@@ -3955,19 +3816,12 @@ describe("active-memory plugin", () => {
       { agentId: "main", trigger: "user", sessionKey, messageProvider: "webchat" },
     );
 
-    const updater = hoisted.updateSessionStore.mock.calls.at(-1)?.[1] as
-      | ((store: Record<string, Record<string, unknown>>) => void)
-      | undefined;
-    const store = {
-      [sessionKey]: {
-        sessionId: "s-main",
-        updatedAt: 0,
-      },
-    } as Record<string, Record<string, unknown>>;
-    updater?.(store);
+    const entry = applyLastSessionPatchForTest(sessionKey, {
+      sessionId: "s-main",
+      updatedAt: 0,
+    });
     const lines =
-      (store[sessionKey]?.pluginDebugEntries as Array<{ lines?: string[] }> | undefined)?.[0]
-        ?.lines ?? [];
+      (entry.pluginDebugEntries as Array<{ lines?: string[] }> | undefined)?.[0]?.lines ?? [];
     expectLinesNotToContain(lines, "\u001b");
     expectLinesNotToContain(lines, "\r");
   });

@@ -5,7 +5,6 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { SessionManager } from "@mariozechner/pi-coding-agent";
 import {
   queueRuntimeContextForNextTurn,
   resolveRuntimeContextPromptParts,
@@ -28,14 +27,6 @@ function assert(condition: unknown, message: string): asserts condition {
   }
 }
 
-async function readJsonl(filePath: string): Promise<TranscriptEntry[]> {
-  const raw = await fs.readFile(filePath, "utf-8");
-  return raw
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as TranscriptEntry);
-}
-
 function messageText(content: unknown): string {
   if (typeof content === "string") {
     return content;
@@ -52,10 +43,8 @@ function messageText(content: unknown): string {
     .join("");
 }
 
-async function verifyRuntimeContextTranscriptShape(root: string) {
-  const sessionFile = path.join(root, ".openclaw", "agents", "main", "sessions", "runtime.jsonl");
-  await fs.mkdir(path.dirname(sessionFile), { recursive: true });
-  const sessionManager = SessionManager.open(sessionFile);
+async function verifyRuntimeContextTranscriptShape() {
+  const entries: TranscriptEntry[] = [];
   const effectivePrompt = [
     "visible ask",
     "",
@@ -79,27 +68,29 @@ async function verifyRuntimeContextTranscriptShape(root: string) {
     session: {
       sendCustomMessage: async (message, options) => {
         assert(options?.deliverAs === "nextTurn", "runtime context was not queued for next turn");
-        sessionManager.appendCustomMessageEntry(
-          message.customType,
-          message.content,
-          message.display,
-          message.details,
-        );
+        entries.push({
+          type: "custom_message",
+          customType: message.customType,
+          content: message.content,
+          display: message.display,
+        });
       },
     },
   });
-  sessionManager.appendMessage({
-    role: "user",
-    content: promptSubmission.prompt,
-    timestamp: Date.now(),
+  entries.push({
+    type: "message",
+    message: {
+      role: "user",
+      content: promptSubmission.prompt,
+    },
   });
-  sessionManager.appendMessage({
-    role: "assistant",
-    content: "done",
-    timestamp: Date.now() + 1,
+  entries.push({
+    type: "message",
+    message: {
+      role: "assistant",
+      content: "done",
+    },
   });
-
-  const entries = await readJsonl(sessionFile);
   const customEntry = entries.find((entry) => entry.type === "custom_message");
   assert(customEntry, "hidden runtime custom message was not persisted");
   assert(customEntry.customType === "openclaw.runtime-context", "unexpected custom message type");
@@ -119,7 +110,7 @@ async function verifyRuntimeContextTranscriptShape(root: string) {
   );
 }
 
-async function seedBrokenSession(stateDir: string): Promise<string> {
+async function seedBrokenLegacySessionForDoctorMigration(stateDir: string): Promise<string> {
   const sessionsDir = path.join(stateDir, "agents", "main", "sessions");
   const sessionFile = path.join(sessionsDir, "broken.jsonl");
   await fs.mkdir(sessionsDir, { recursive: true });
@@ -170,6 +161,8 @@ async function seedBrokenSession(stateDir: string): Promise<string> {
     `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`,
     "utf-8",
   );
+  // This is intentionally a legacy input: the scenario proves doctor imports
+  // session indexes and transcript JSONL into SQLite, then removes the sources.
   await fs.writeFile(
     path.join(sessionsDir, "sessions.json"),
     JSON.stringify(
@@ -192,7 +185,7 @@ async function seedBrokenSession(stateDir: string): Promise<string> {
 async function verifyDoctorRepair(root: string) {
   const stateDir = path.join(root, ".openclaw");
   const configPath = path.join(stateDir, "openclaw.json");
-  const sessionFile = await seedBrokenSession(stateDir);
+  const sessionFile = await seedBrokenLegacySessionForDoctorMigration(stateDir);
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   await fs.writeFile(configPath, JSON.stringify({ plugins: { enabled: false } }, null, 2));
 
@@ -223,7 +216,18 @@ async function verifyDoctorRepair(root: string) {
     result.status === 0,
     `doctor --fix failed\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
   );
-  const entries = await readJsonl(sessionFile);
+  await fs.access(sessionFile).then(
+    () => {
+      throw new Error("doctor left legacy transcript JSONL after SQLite import");
+    },
+    () => undefined,
+  );
+  const { loadSqliteSessionTranscriptEvents } =
+    (await import("../../dist/config/sessions/transcript-store.sqlite.js")) as typeof import("../../src/config/sessions/transcript-store.sqlite.js");
+  const entries = loadSqliteSessionTranscriptEvents({
+    agentId: "main",
+    sessionId: "broken-session",
+  }).map((entry) => entry.event as TranscriptEntry);
   const ids = entries.map((entry) => (entry as { id?: string }).id).filter(Boolean);
   assert(
     JSON.stringify(ids) ===
@@ -236,10 +240,6 @@ async function verifyDoctorRepair(root: string) {
     ),
     "doctor repair left runtime context in active transcript",
   );
-  const backups = (await fs.readdir(path.dirname(sessionFile))).filter((name) =>
-    name.includes(".pre-doctor-branch-repair-"),
-  );
-  assert(backups.length === 1, `expected one doctor backup, got ${backups.length}`);
 }
 
 async function main() {
@@ -248,7 +248,7 @@ async function main() {
   process.env.OPENCLAW_STATE_DIR = path.join(root, ".openclaw");
   process.env.OPENCLAW_CONFIG_PATH = path.join(process.env.OPENCLAW_STATE_DIR, "openclaw.json");
   try {
-    await verifyRuntimeContextTranscriptShape(root);
+    await verifyRuntimeContextTranscriptShape();
     await verifyDoctorRepair(root);
     console.log("session runtime context Docker E2E passed");
   } finally {

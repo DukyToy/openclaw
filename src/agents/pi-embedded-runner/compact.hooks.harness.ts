@@ -359,9 +359,9 @@ export async function loadCompactHooksHarness(): Promise<{
     };
   });
 
-  vi.doMock("@mariozechner/pi-ai/oauth", async () => {
-    const actual = await vi.importActual<typeof import("@mariozechner/pi-ai/oauth")>(
-      "@mariozechner/pi-ai/oauth",
+  vi.doMock("../pi-ai-oauth-contract.js", async () => {
+    const actual = await vi.importActual<typeof import("../pi-ai-oauth-contract.js")>(
+      "../pi-ai-oauth-contract.js",
     );
     return {
       ...actual,
@@ -370,7 +370,7 @@ export async function loadCompactHooksHarness(): Promise<{
     };
   });
 
-  vi.doMock("@mariozechner/pi-coding-agent", () => ({
+  vi.doMock("../pi-coding-agent-contract.js", () => ({
     AuthStorage: function AuthStorage() {},
     ModelRegistry: function ModelRegistry() {},
     createAgentSession: vi.fn(async () => {
@@ -444,14 +444,8 @@ export async function loadCompactHooksHarness(): Promise<{
     resolveSandboxContext: resolveSandboxContextMock,
   }));
 
-  vi.doMock("../session-file-repair.js", () => ({
-    repairSessionFileIfNeeded: vi.fn(async () => {}),
-  }));
-
-  vi.doMock("../session-write-lock.js", () => ({
-    acquireSessionWriteLock: vi.fn(async () => ({ release: vi.fn(async () => {}) })),
-    resolveSessionLockMaxHoldFromTimeout: vi.fn(() => 0),
-    resolveSessionWriteLockAcquireTimeoutMs: vi.fn(() => 60_000),
+  vi.doMock("../transcript-state-repair.js", () => ({
+    repairTranscriptSessionStateIfNeeded: vi.fn(async () => {}),
   }));
 
   vi.doMock("../../context-engine/init.js", () => ({
@@ -711,11 +705,6 @@ export async function loadCompactHooksHarness(): Promise<{
       async (provider: string, modelId: string, agentDir?: string, cfg?: unknown) =>
         resolveModelMock(provider, modelId, agentDir, cfg),
     ),
-  }));
-
-  vi.doMock("./session-manager-cache.js", () => ({
-    prewarmSessionFile: vi.fn(async () => {}),
-    trackSessionManagerAccess: vi.fn(),
   }));
 
   vi.doMock("./system-prompt.js", () => ({

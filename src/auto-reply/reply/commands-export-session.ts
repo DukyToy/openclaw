@@ -6,8 +6,11 @@ import {
   parseSessionEntries,
   type SessionEntry as PiSessionEntry,
   type SessionHeader,
-} from "@mariozechner/pi-coding-agent";
-import { pathExists } from "../../infra/fs-safe.js";
+} from "../../agents/transcript/session-transcript-contract.js";
+import {
+  exportSqliteSessionTranscriptJsonl,
+  hasSqliteSessionTranscriptEvents,
+} from "../../config/sessions/transcript-store.sqlite.js";
 import type { ReplyPayload } from "../types.js";
 import {
   isReplyPayload,
@@ -144,12 +147,28 @@ async function writeNewDefaultExportFile(filePath: string, html: string): Promis
   }
   throw new Error(`Could not find an unused export filename near ${filePath}`);
 }
-async function readSessionDataFromTranscript(sessionFile: string): Promise<{
+function hasScopedSqliteTranscriptEvents(params: { agentId: string; sessionId: string }): boolean {
+  try {
+    return hasSqliteSessionTranscriptEvents(params);
+  } catch {
+    return false;
+  }
+}
+
+async function readSessionDataFromTranscript(params: {
+  agentId: string;
+  sessionId: string;
+}): Promise<{
   header: SessionHeader | null;
   entries: PiSessionEntry[];
   leafId: string | null;
 }> {
-  const raw = await fsp.readFile(sessionFile, "utf-8");
+  if (!hasScopedSqliteTranscriptEvents(params)) {
+    throw new Error(
+      `Transcript is not in SQLite for agent ${params.agentId} session ${params.sessionId}. Run "openclaw doctor --fix" to import legacy JSONL transcripts.`,
+    );
+  }
+  const raw = exportSqliteSessionTranscriptJsonl(params);
   const fileEntries = parseSessionEntries(raw);
   migrateSessionEntries(fileEntries);
   const header =
@@ -172,14 +191,19 @@ export async function buildExportSessionReply(params: HandleCommandsParams): Pro
   if (isReplyPayload(sessionTarget)) {
     return sessionTarget;
   }
-  const { entry, sessionFile } = sessionTarget;
+  const { agentId, entry } = sessionTarget;
 
-  if (!(await pathExists(sessionFile))) {
-    return { text: `❌ Session file not found: ${sessionFile}` };
+  if (!hasScopedSqliteTranscriptEvents({ agentId, sessionId: entry.sessionId })) {
+    return {
+      text: `❌ Session transcript has not been migrated into SQLite. Run \`openclaw doctor --fix\` and try again.`,
+    };
   }
 
   // 2. Load session entries
-  const { entries, header, leafId } = await readSessionDataFromTranscript(sessionFile);
+  const { entries, header, leafId } = await readSessionDataFromTranscript({
+    agentId,
+    sessionId: entry.sessionId,
+  });
 
   // 3. Build full system prompt
   const { systemPrompt, tools } = await resolveCommandsSystemPromptBundle({

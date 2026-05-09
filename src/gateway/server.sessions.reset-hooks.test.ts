@@ -1,7 +1,7 @@
-import fs from "node:fs/promises";
-import path from "node:path";
 import { expect, test } from "vitest";
-import { embeddedRunMock, testState, writeSessionStore } from "./test-helpers.js";
+import { getSessionEntry, upsertSessionEntry } from "../config/sessions.js";
+import { replaceSqliteSessionTranscriptEvents } from "../config/sessions/transcript-store.sqlite.js";
+import { embeddedRunMock, seedGatewaySessionEntries, testState } from "./test-helpers.js";
 import {
   setupGatewaySessionsTestHarness,
   bootstrapCacheMocks,
@@ -16,13 +16,13 @@ import {
   directSessionReq,
 } from "./test/server-sessions.test-helpers.js";
 
-const { createSessionStoreDir, seedActiveMainSession } = setupGatewaySessionsTestHarness();
+const { createSessionFixtureDir, seedActiveMainSession } = setupGatewaySessionsTestHarness();
 
 test("sessions.reset emits internal command hook with reason", async () => {
-  const { dir } = await createSessionStoreDir();
+  const { dir } = await createSessionFixtureDir();
   await writeSingleLineSession(dir, "sess-main", "hello");
 
-  await writeSessionStore({
+  await seedGatewaySessionEntries({
     entries: {
       main: sessionStoreEntry("sess-main"),
     },
@@ -67,23 +67,23 @@ test("sessions.reset emits internal command hook with reason", async () => {
 });
 
 test("sessions.reset emits before_reset hook with transcript context", async () => {
-  const { dir } = await createSessionStoreDir();
-  const transcriptPath = path.join(dir, "sess-main.jsonl");
-  await fs.writeFile(
-    transcriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m1",
-      message: { role: "user", content: "hello from transcript" },
-    })}\n`,
-    "utf-8",
-  );
+  await createSessionFixtureDir();
+  replaceSqliteSessionTranscriptEvents({
+    agentId: "main",
+    sessionId: "sess-main",
+    events: [
+      {
+        type: "message",
+        id: "m1",
+        message: { role: "user", content: "hello from transcript" },
+      },
+    ],
+  });
 
-  await writeSessionStore({
+  await seedGatewaySessionEntries({
     entries: {
       main: {
         sessionId: "sess-main",
-        sessionFile: transcriptPath,
         updatedAt: Date.now(),
       },
     },
@@ -101,7 +101,6 @@ test("sessions.reset emits before_reset hook with transcript context", async () 
     beforeResetHookMocks.runBeforeReset.mock.calls as unknown as Array<[unknown, unknown]>
   )[0] ?? [undefined, undefined];
   expect(event).toMatchObject({
-    sessionFile: transcriptPath,
     reason: "new",
     messages: [
       {
@@ -117,24 +116,74 @@ test("sessions.reset emits before_reset hook with transcript context", async () 
   });
 });
 
-test("sessions.reset emits enriched session_end and session_start hooks", async () => {
-  const { dir } = await createSessionStoreDir();
-  const transcriptPath = path.join(dir, "sess-main.jsonl");
-  await fs.writeFile(
-    transcriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m1",
-      message: { role: "user", content: "hello from transcript" },
-    })}\n`,
-    "utf-8",
-  );
+test("sessions.reset emits before_reset hook with scoped SQLite transcript context", async () => {
+  await createSessionFixtureDir();
+  replaceSqliteSessionTranscriptEvents({
+    agentId: "main",
+    sessionId: "sess-main-sqlite",
+    events: [
+      {
+        type: "message",
+        id: "m1",
+        message: { role: "user", content: "hello from sqlite transcript" },
+      },
+    ],
+  });
 
-  await writeSessionStore({
+  await seedGatewaySessionEntries({
+    entries: {
+      main: {
+        sessionId: "sess-main-sqlite",
+        updatedAt: Date.now(),
+      },
+    },
+  });
+
+  beforeResetHookState.hasBeforeResetHook = true;
+
+  const reset = await directSessionReq<{ ok: true; key: string }>("sessions.reset", {
+    key: "main",
+    reason: "new",
+  });
+  expect(reset.ok).toBe(true);
+  expect(beforeResetHookMocks.runBeforeReset).toHaveBeenCalledTimes(1);
+  const [event, context] = (
+    beforeResetHookMocks.runBeforeReset.mock.calls as unknown as Array<[unknown, unknown]>
+  )[0] ?? [undefined, undefined];
+  expect(event).toMatchObject({
+    reason: "new",
+    messages: [
+      {
+        role: "user",
+        content: "hello from sqlite transcript",
+      },
+    ],
+  });
+  expect(context).toMatchObject({
+    agentId: "main",
+    sessionKey: "agent:main:main",
+    sessionId: "sess-main-sqlite",
+  });
+});
+
+test("sessions.reset emits enriched session_end and session_start hooks", async () => {
+  await createSessionFixtureDir();
+  replaceSqliteSessionTranscriptEvents({
+    agentId: "main",
+    sessionId: "sess-main",
+    events: [
+      {
+        type: "message",
+        id: "m1",
+        message: { role: "user", content: "hello from transcript" },
+      },
+    ],
+  });
+
+  await seedGatewaySessionEntries({
     entries: {
       main: {
         sessionId: "sess-main",
-        sessionFile: transcriptPath,
         updatedAt: Date.now(),
       },
     },
@@ -159,11 +208,7 @@ test("sessions.reset emits enriched session_end and session_start hooks", async 
     sessionId: "sess-main",
     sessionKey: "agent:main:main",
     reason: "new",
-    transcriptArchived: true,
   });
-  expect((endEvent as { sessionFile?: string } | undefined)?.sessionFile).toContain(
-    ".jsonl.reset.",
-  );
   expect((endEvent as { nextSessionId?: string } | undefined)?.nextSessionId).toBe(
     (startEvent as { sessionId?: string } | undefined)?.sessionId,
   );
@@ -184,7 +229,7 @@ test("sessions.reset emits enriched session_end and session_start hooks", async 
 });
 
 test("sessions.reset returns unavailable when active run does not stop", async () => {
-  const { dir, storePath } = await seedActiveMainSession();
+  await seedActiveMainSession();
   const waitCallCountAtSnapshotClear: number[] = [];
   bootstrapCacheMocks.clearBootstrapSnapshot.mockImplementation(() => {
     waitCallCountAtSnapshotClear.push(embeddedRunMock.waitCalls.length);
@@ -200,72 +245,56 @@ test("sessions.reset returns unavailable when active run does not stop", async (
   expect(reset.ok).toBe(false);
   expect(reset.error?.code).toBe("UNAVAILABLE");
   expect(reset.error?.message ?? "").toMatch(/still active/i);
-  expectActiveRunCleanup("agent:main:main", ["main", "agent:main:main", "sess-main"], "sess-main");
+  expectActiveRunCleanup("agent:main:main", ["agent:main:main", "sess-main"], "sess-main");
   expect(beforeResetHookMocks.runBeforeReset).not.toHaveBeenCalled();
   expect(waitCallCountAtSnapshotClear).toEqual([1]);
   expect(browserSessionTabMocks.closeTrackedBrowserTabsForSessions).not.toHaveBeenCalled();
 
-  const store = JSON.parse(await fs.readFile(storePath, "utf-8")) as Record<
-    string,
-    { sessionId?: string }
-  >;
-  expect(store["agent:main:main"]?.sessionId).toBe("sess-main");
-  const filesAfterResetAttempt = await fs.readdir(dir);
-  expect(filesAfterResetAttempt).not.toContainEqual(
-    expect.stringMatching(/^sess-main\.jsonl\.reset\./),
+  expect(getSessionEntry({ agentId: "main", sessionKey: "agent:main:main" })?.sessionId).toBe(
+    "sess-main",
   );
 });
 
-test("sessions.reset emits before_reset for the entry actually reset in the writer slot", async () => {
-  const { dir } = await createSessionStoreDir();
-  const oldTranscriptPath = path.join(dir, "sess-old.jsonl");
-  const newTranscriptPath = path.join(dir, "sess-new.jsonl");
-  await fs.writeFile(
-    oldTranscriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m-old",
-      message: { role: "user", content: "old transcript" },
-    })}\n`,
-    "utf-8",
-  );
-  await fs.writeFile(
-    newTranscriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m-new",
-      message: { role: "user", content: "new transcript" },
-    })}\n`,
-    "utf-8",
-  );
+test("sessions.reset emits before_reset for the entry actually reset in the SQLite patch", async () => {
+  await createSessionFixtureDir();
+  replaceSqliteSessionTranscriptEvents({
+    agentId: "main",
+    sessionId: "sess-old",
+    events: [
+      {
+        type: "message",
+        id: "m-old",
+        message: { role: "user", content: "old transcript" },
+      },
+    ],
+  });
+  replaceSqliteSessionTranscriptEvents({
+    agentId: "main",
+    sessionId: "sess-new",
+    events: [
+      {
+        type: "message",
+        id: "m-new",
+        message: { role: "user", content: "new transcript" },
+      },
+    ],
+  });
 
-  await writeSessionStore({
+  await seedGatewaySessionEntries({
     entries: {
       main: {
         sessionId: "sess-old",
-        sessionFile: oldTranscriptPath,
         updatedAt: Date.now(),
       },
     },
   });
 
   beforeResetHookState.hasBeforeResetHook = true;
-  const [{ getRuntimeConfig }, { resolveGatewaySessionStoreTarget }, { updateSessionStore }] =
-    await Promise.all([
-      import("../config/config.js"),
-      import("./session-utils.js"),
-      import("../config/sessions.js"),
-    ]);
-  const gatewayStorePath = resolveGatewaySessionStoreTarget({
-    cfg: getRuntimeConfig(),
-    key: "main",
-  }).storePath;
-
   const { performGatewaySessionReset } = await import("./session-reset-service.js");
-  await updateSessionStore(gatewayStorePath, (store) => {
-    store["agent:main:main"] = sessionStoreEntry("sess-new", {
-      sessionFile: newTranscriptPath,
-    });
+  upsertSessionEntry({
+    agentId: "main",
+    sessionKey: "agent:main:main",
+    entry: sessionStoreEntry("sess-new", {}),
   });
 
   const reset = await performGatewaySessionReset({
@@ -283,7 +312,6 @@ test("sessions.reset emits before_reset for the entry actually reset in the writ
     beforeResetHookMocks.runBeforeReset.mock.calls as unknown as Array<[unknown, unknown]>
   )[0] ?? [undefined, undefined];
   expect(event).toMatchObject({
-    sessionFile: newTranscriptPath,
     reason: "new",
     messages: [
       {
@@ -300,10 +328,10 @@ test("sessions.reset emits before_reset for the entry actually reset in the writ
 });
 
 test("sessions.create with emitCommandHooks=true fires command:new hook against parent (#76957)", async () => {
-  const { dir } = await createSessionStoreDir();
+  const { dir } = await createSessionFixtureDir();
   await writeSingleLineSession(dir, "sess-parent", "hello from parent");
 
-  await writeSessionStore({
+  await seedGatewaySessionEntries({
     entries: {
       main: sessionStoreEntry("sess-parent"),
     },
@@ -335,23 +363,23 @@ test("sessions.create with emitCommandHooks=true fires command:new hook against 
 });
 
 test("sessions.create with emitCommandHooks=true emits reset lifecycle hooks against parent (#76957)", async () => {
-  const { dir } = await createSessionStoreDir();
-  const transcriptPath = path.join(dir, "sess-parent-hooks.jsonl");
-  await fs.writeFile(
-    transcriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m1",
-      message: { role: "user", content: "remember this before new" },
-    })}\n`,
-    "utf-8",
-  );
+  await createSessionFixtureDir();
+  replaceSqliteSessionTranscriptEvents({
+    agentId: "main",
+    sessionId: "sess-parent-hooks",
+    events: [
+      {
+        type: "message",
+        id: "m1",
+        message: { role: "user", content: "remember this before new" },
+      },
+    ],
+  });
 
-  await writeSessionStore({
+  await seedGatewaySessionEntries({
     entries: {
       main: {
         sessionId: "sess-parent-hooks",
-        sessionFile: transcriptPath,
         updatedAt: Date.now(),
       },
     },
@@ -370,7 +398,6 @@ test("sessions.create with emitCommandHooks=true emits reset lifecycle hooks aga
     beforeResetHookMocks.runBeforeReset.mock.calls as unknown as Array<[unknown, unknown]>
   )[0] ?? [undefined, undefined];
   expect(beforeResetEvent).toMatchObject({
-    sessionFile: transcriptPath,
     reason: "new",
     messages: [
       {
@@ -411,25 +438,25 @@ test("sessions.create with emitCommandHooks=true emits reset lifecycle hooks aga
 });
 
 test("sessions.create with emitCommandHooks=true resets parent in place when session.dmScope is 'main' (#77434)", async () => {
-  const { dir } = await createSessionStoreDir();
-  const transcriptPath = path.join(dir, "sess-parent-dms.jsonl");
-  await fs.writeFile(
-    transcriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m1",
-      message: { role: "user", content: "hello before /new" },
-    })}\n`,
-    "utf-8",
-  );
+  await createSessionFixtureDir();
+  replaceSqliteSessionTranscriptEvents({
+    agentId: "main",
+    sessionId: "sess-parent-dms",
+    events: [
+      {
+        type: "message",
+        id: "m1",
+        message: { role: "user", content: "hello before /new" },
+      },
+    ],
+  });
 
   testState.sessionConfig = { dmScope: "main" };
   try {
-    await writeSessionStore({
+    await seedGatewaySessionEntries({
       entries: {
         main: {
           sessionId: "sess-parent-dms",
-          sessionFile: transcriptPath,
           updatedAt: Date.now(),
         },
       },
@@ -473,10 +500,10 @@ test("sessions.create with emitCommandHooks=true resets parent in place when ses
 });
 
 test("sessions.create without emitCommandHooks does not fire command:new hook (#76957)", async () => {
-  const { dir } = await createSessionStoreDir();
+  const { dir } = await createSessionFixtureDir();
   await writeSingleLineSession(dir, "sess-parent2", "hello from parent 2");
 
-  await writeSessionStore({
+  await seedGatewaySessionEntries({
     entries: {
       main: sessionStoreEntry("sess-parent2"),
     },

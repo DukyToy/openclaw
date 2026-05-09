@@ -54,8 +54,7 @@ afterEach(() => {
 function createTaskRegistryMaintenanceHarness(params: {
   tasks: TaskRecord[];
   sessionStore?: Record<string, SessionEntry>;
-  loadSessionStore?: TaskRegistryMaintenanceRuntime["loadSessionStore"];
-  resolveStorePath?: TaskRegistryMaintenanceRuntime["resolveStorePath"];
+  getSessionEntry?: TaskRegistryMaintenanceRuntime["getSessionEntry"];
   deriveSessionChatTypeFromKey?: TaskRegistryMaintenanceRuntime["deriveSessionChatTypeFromKey"];
   acpEntry?: AcpSessionStoreEntry["entry"];
   activeCronJobIds?: string[];
@@ -77,22 +76,25 @@ function createTaskRegistryMaintenanceHarness(params: {
       acpEntry !== undefined
         ? ({
             cfg: {} as never,
-            storePath: "",
+            agentId: "main",
             sessionKey: "",
-            storeSessionKey: "",
+            rowSessionKey: "",
             entry: acpEntry,
-            storeReadFailed: false,
+            readFailed: false,
           } satisfies AcpSessionStoreEntry)
         : ({
             cfg: {} as never,
-            storePath: "",
+            agentId: "main",
             sessionKey: "",
-            storeSessionKey: "",
+            rowSessionKey: "",
             entry: undefined,
-            storeReadFailed: false,
+            readFailed: false,
           } satisfies AcpSessionStoreEntry),
-    loadSessionStore: params.loadSessionStore ?? (() => sessionStore),
-    resolveStorePath: params.resolveStorePath ?? (() => ""),
+    getSessionEntry:
+      params.getSessionEntry ??
+      (({ sessionKey }) => {
+        return sessionStore[sessionKey];
+      }),
     ...(params.deriveSessionChatTypeFromKey
       ? { deriveSessionChatTypeFromKey: params.deriveSessionChatTypeFromKey }
       : {}),
@@ -167,10 +169,9 @@ function createTaskRegistryMaintenanceHarness(params: {
       return next;
     },
     isCronRuntimeAuthoritative: () => params.cronRuntimeAuthoritative ?? true,
-    resolveCronStorePath: () => "/tmp/openclaw-test-cron/jobs.json",
+    resolveCronStoreKey: () => "test-cron-store",
     loadCronStoreSync: () => params.cronStore ?? { version: 1, jobs: [] },
-    resolveCronRunLogPath: ({ jobId }) => jobId,
-    readCronRunLogEntriesSync: (jobId) => cronRunLogEntries[jobId] ?? [],
+    readCronRunLogEntriesSync: (_storeKey, opts) => cronRunLogEntries[opts?.jobId ?? ""] ?? [],
   };
 
   setTaskRegistryMaintenanceRuntimeForTests(runtime);
@@ -178,7 +179,7 @@ function createTaskRegistryMaintenanceHarness(params: {
 }
 
 describe("task-registry maintenance issue #60299", () => {
-  it("reuses session store reads across stale subagent task checks in one pass", async () => {
+  it("checks stale subagent task backing sessions with row reads", async () => {
     const tasks = Array.from({ length: 10 }, (_, index) =>
       makeStaleTask({
         runtime: "subagent",
@@ -186,16 +187,15 @@ describe("task-registry maintenance issue #60299", () => {
         childSessionKey: `agent:main:subagent:stale-${index}`,
       }),
     );
-    const loadSessionStoreMock = vi.fn(() => ({}));
+    const getSessionEntryMock = vi.fn(() => undefined);
 
     createTaskRegistryMaintenanceHarness({
       tasks,
-      loadSessionStore: loadSessionStoreMock,
-      resolveStorePath: () => "/tmp/openclaw-test-sessions-main.json",
+      getSessionEntry: getSessionEntryMock,
     });
 
     expect(await runTaskRegistryMaintenance()).toMatchObject({ reconciled: tasks.length });
-    expect(loadSessionStoreMock).toHaveBeenCalledTimes(1);
+    expect(getSessionEntryMock).toHaveBeenCalledTimes(tasks.length);
   });
 
   it("reuses CLI channel session type derivation across duplicate stale task checks", async () => {

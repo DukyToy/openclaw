@@ -10,6 +10,9 @@ title: "Migrate"
 
 Import state from another agent system through a plugin-owned migration provider. Bundled providers cover Codex CLI state, [Claude](/install/migrating-claude), and [Hermes](/install/migrating-hermes); third-party plugins can register additional providers.
 
+OpenClaw's own legacy file-to-database import is a doctor repair step. Run
+`openclaw doctor --fix` after upgrading an older state directory.
+
 <Tip>
 For user-facing walkthroughs, see [Migrating from Claude](/install/migrating-claude) and [Migrating from Hermes](/install/migrating-hermes). The [migration hub](/install/migrating) lists all paths.
 </Tip>

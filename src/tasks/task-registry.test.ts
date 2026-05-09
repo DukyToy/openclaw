@@ -117,11 +117,11 @@ function configureTaskRegistryMaintenanceRuntimeForTest(params: {
 }): void {
   const emptyAcpEntry = {
     cfg: {} as never,
-    storePath: "",
+    agentId: "main",
     sessionKey: "",
-    storeSessionKey: "",
+    rowSessionKey: "",
     entry: undefined,
-    storeReadFailed: false,
+    readFailed: false,
   } satisfies AcpSessionStoreEntry;
   setTaskRegistryMaintenanceRuntimeForTests({
     listAcpSessionEntries: async () => params.acpEntries ?? [],
@@ -129,8 +129,7 @@ function configureTaskRegistryMaintenanceRuntimeForTest(params: {
     listSessionBindingsBySession: () => params.sessionBindings ?? [],
     closeAcpSession: params.closeAcpSession,
     unbindSessionBindings: params.unbindSessionBindings,
-    loadSessionStore: () => ({}),
-    resolveStorePath: () => "",
+    getSessionEntry: () => undefined,
     parseAgentSessionKey: () => null as ParsedAgentSessionKey | null,
     isCronJobActive: () => false,
     getAgentRunContext: () => undefined,
@@ -185,9 +184,8 @@ function configureTaskRegistryMaintenanceRuntimeForTest(params: {
       return next;
     },
     isCronRuntimeAuthoritative: () => true,
-    resolveCronStorePath: () => "/tmp/openclaw-test-cron/jobs.json",
+    resolveCronStoreKey: () => "test-cron-store",
     loadCronStoreSync: () => ({ version: 1, jobs: [] }),
-    resolveCronRunLogPath: ({ jobId }) => jobId,
     readCronRunLogEntriesSync: () => [],
   });
 }
@@ -226,9 +224,9 @@ function createAcpSessionStoreEntry(params: {
   } as const;
   return {
     cfg: {} as never,
-    storePath: "/tmp/openclaw-test-sessions.json",
+    agentId: "main",
     sessionKey: params.sessionKey,
-    storeSessionKey: params.sessionKey,
+    rowSessionKey: params.sessionKey,
     entry: {
       sessionId: `${params.sessionKey}:session`,
       updatedAt: Date.now(),
@@ -236,7 +234,7 @@ function createAcpSessionStoreEntry(params: {
       acp,
     },
     acp,
-    storeReadFailed: false,
+    readFailed: false,
   };
 }
 
@@ -2083,14 +2081,13 @@ describe("task-registry", () => {
         listAcpSessionEntries: async () => [],
         readAcpSessionEntry: () => ({
           cfg: {} as never,
-          storePath: "",
+          agentId: "main",
           sessionKey: "",
-          storeSessionKey: "",
+          rowSessionKey: "",
           entry: undefined,
-          storeReadFailed: false,
+          readFailed: false,
         }),
-        loadSessionStore: () => ({}),
-        resolveStorePath: () => "",
+        getSessionEntry: () => undefined,
         parseAgentSessionKey: () => null,
         isCronJobActive: () => false,
         getAgentRunContext: () => undefined,
@@ -2107,9 +2104,8 @@ describe("task-registry", () => {
         resolveTaskForLookupToken: () => undefined,
         setTaskCleanupAfterById: () => null,
         isCronRuntimeAuthoritative: () => true,
-        resolveCronStorePath: () => "/tmp/openclaw-test-cron/jobs.json",
+        resolveCronStoreKey: () => "test-cron-store",
         loadCronStoreSync: () => ({ version: 1, jobs: [] }),
-        resolveCronRunLogPath: ({ jobId }) => jobId,
         readCronRunLogEntriesSync: () => [],
       });
 

@@ -158,7 +158,7 @@ export type SessionModelUsage = {
 
 export type SessionCostSummary = CostUsageTotals & {
   sessionId?: string;
-  sessionFile?: string;
+  agentId?: string;
   firstActivity?: number;
   lastActivity?: number;
   durationMs?: number;
@@ -176,8 +176,8 @@ export type SessionCostSummary = CostUsageTotals & {
 };
 
 export type DiscoveredSession = {
+  agentId: string;
   sessionId: string;
-  sessionFile: string;
   mtime: number;
   firstUserMessage?: string;
 };

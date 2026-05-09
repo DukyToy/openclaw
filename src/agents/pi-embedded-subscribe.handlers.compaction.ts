@@ -1,6 +1,6 @@
-import type { AgentEvent } from "@mariozechner/pi-agent-core";
 import { emitAgentEvent } from "../infra/agent-events.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
+import type { AgentEvent } from "./agent-core-contract.js";
 import type { EmbeddedPiSubscribeContext } from "./pi-embedded-subscribe.handlers.types.js";
 import { makeZeroUsageSnapshot } from "./usage.js";
 
@@ -27,7 +27,6 @@ export function handleCompactionStart(ctx: EmbeddedPiSubscribeContext) {
         {
           messageCount: ctx.params.session.messages?.length ?? 0,
           messages: ctx.params.session.messages,
-          sessionFile: ctx.params.session.sessionFile,
         },
         {
           sessionKey: ctx.params.sessionKey,
@@ -59,10 +58,9 @@ export function handleCompactionEnd(
         : undefined;
     ctx.noteCompactionTokensAfter(tokensAfter);
     const observedCompactionCount = ctx.getCompactionCount();
-    void reconcileSessionStoreCompactionCountAfterSuccess({
+    void reconcileSessionRowCompactionCountAfterSuccess({
       sessionKey: ctx.params.sessionKey,
       agentId: ctx.params.agentId,
-      configStore: ctx.params.config?.session?.store,
       observedCompactionCount,
     }).catch((err) => {
       ctx.log.warn(`late compaction count reconcile failed: ${String(err)}`);
@@ -98,7 +96,6 @@ export function handleCompactionEnd(
           {
             messageCount: ctx.params.session.messages?.length ?? 0,
             compactedCount: ctx.getCompactionCount(),
-            sessionFile: ctx.params.session.sessionFile,
           },
           { sessionKey: ctx.params.sessionKey },
         )
@@ -109,14 +106,13 @@ export function handleCompactionEnd(
   }
 }
 
-export async function reconcileSessionStoreCompactionCountAfterSuccess(params: {
+export async function reconcileSessionRowCompactionCountAfterSuccess(params: {
   sessionKey?: string;
   agentId?: string;
-  configStore?: string;
   observedCompactionCount: number;
   now?: number;
 }): Promise<number | undefined> {
-  const { reconcileSessionStoreCompactionCountAfterSuccess: reconcile } =
+  const { reconcileSessionRowCompactionCountAfterSuccess: reconcile } =
     await import("./pi-embedded-subscribe.handlers.compaction.runtime.js");
   return reconcile(params);
 }
