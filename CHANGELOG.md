@@ -142,6 +142,8 @@ Docs: https://docs.openclaw.ai
 
 - Channels/iMessage: remove the bundled BlueBubbles channel surface and deprecate BlueBubbles-backed iMessage setup in OpenClaw. Existing `channels.bluebubbles` configs must migrate to `channels.imessage` using `imsg` on a signed-in Mac or an SSH wrapper, and non-macOS default `imsg` configs now report remote-Mac wrapper guidance.
 
+- Tasks: quarantine corrupt task-registry `runs.sqlite` stores, preserve DB/WAL/SHM evidence with a manifest, and recreate a fresh registry DB so startup can continue. Addresses #71689.
+
 ### Fixes
 
 - OpenAI/Codex: install the Codex runtime plugin from npm during OpenAI onboarding and load it automatically for implicit OpenAI model routes, while preserving manual PI runtime overrides. Fixes #79358.
