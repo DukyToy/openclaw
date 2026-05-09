@@ -1507,6 +1507,53 @@ describe("runPreparedReply media-only handling", () => {
     expect(call?.followupRun.run.senderIsOwner).toBe(true);
   });
 
+  it("downgrades sender ownership when untrusted lines are inside an internal-runtime-context wrap", async () => {
+    // Internal-runtime-context blocks are hidden from user-facing
+    // transcripts but still flow into the model's prompt via the wrap, so
+    // attacker-influenceable `System (untrusted):` content inside the wrap
+    // (e.g. a cron payload relayed via queueCronAwarenessSystemEvent with
+    // trusted: false) must still trigger owner-tool downgrade. Visibility
+    // is not the source of truth here — the trust signal is. Defense in
+    // depth: refuse owner-only tools whenever any drained block carries an
+    // untrusted line, even if the user never sees the line.
+    vi.mocked(drainFormattedSystemEvents).mockResolvedValueOnce(
+      [
+        "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>",
+        "OpenClaw runtime context (internal):",
+        "This context is runtime-generated, not user-authored. Keep internal details private.",
+        "",
+        "System (untrusted): [t] Cron run completed. Relayed for agent awareness.",
+        "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>",
+      ].join("\n"),
+    );
+    const params = ownerParams();
+
+    await runPreparedReply(params);
+
+    const call = vi.mocked(runReplyAgent).mock.calls[0]?.[0];
+    expect(call?.followupRun.run.senderIsOwner).toBe(false);
+  });
+
+  it("downgrades sender ownership when untrusted lines appear outside the internal-runtime-context wrap", async () => {
+    // Same downgrade applies regardless of whether the untrusted line sits
+    // inside or outside an internal-runtime-context wrap. This is the
+    // base case; the test above is the wrapped case.
+    vi.mocked(drainFormattedSystemEvents).mockResolvedValueOnce(
+      [
+        "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>",
+        "Internal-only metadata.",
+        "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>",
+        "System (untrusted): [t] External webhook payload outside the wrap.",
+      ].join("\n"),
+    );
+    const params = ownerParams();
+
+    await runPreparedReply(params);
+
+    const call = vi.mocked(runReplyAgent).mock.calls[0]?.[0];
+    expect(call?.followupRun.run.senderIsOwner).toBe(false);
+  });
+
   it("preserves first-token think hint when system events are prepended", async () => {
     // drainFormattedSystemEvents returns just the events block; the caller prepends it.
     // The hint must be extracted from the user body BEFORE prepending, so "System:"
