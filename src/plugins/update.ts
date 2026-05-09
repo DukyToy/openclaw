@@ -1236,7 +1236,8 @@ export async function updateNpmInstalledPlugins(params: {
         continue;
       }
 
-      const nextVersion = probe.version ?? "unknown";
+      const nextVersion = probe.version ?? probe.npmResolution?.version ?? "unknown";
+      const effectiveProbeVersion = probe.version ?? probe.npmResolution?.version;
       const currentLabel = currentVersion ?? "unknown";
       const gitProbe =
         record.source === "git"
@@ -1246,13 +1247,13 @@ export async function updateNpmInstalledPlugins(params: {
       const unchanged =
         record.source === "git" && record.gitCommit && gitProbe?.commit
           ? record.gitCommit === gitProbe.commit
-          : Boolean(currentVersion && probe.version && currentVersion === probe.version);
+          : Boolean(currentVersion && effectiveProbeVersion && currentVersion === effectiveProbeVersion);
       if (unchanged) {
         outcomes.push({
           pluginId,
           status: "unchanged",
           currentVersion: currentVersion ?? undefined,
-          nextVersion: probe.version ?? undefined,
+          nextVersion: effectiveProbeVersion ?? undefined,
           message: `${pluginId} is up to date (${currentLabel}).`,
         });
       } else {
@@ -1260,7 +1261,7 @@ export async function updateNpmInstalledPlugins(params: {
           pluginId,
           status: "updated",
           currentVersion: currentVersion ?? undefined,
-          nextVersion: probe.version ?? undefined,
+          nextVersion: effectiveProbeVersion ?? undefined,
           message: `Would update ${pluginId}: ${currentLabel} -> ${nextVersion}.`,
         });
       }
