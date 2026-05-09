@@ -97,6 +97,7 @@ export class CodexAppServerEventProjector {
     { chars: number; messages: number; truncated: boolean }
   >();
   private readonly toolMetas = new Map<string, { toolName: string; meta?: string }>();
+  private lastEmittedAssistantPartialText = "";
   private assistantStarted = false;
   private reasoningStarted = false;
   private reasoningEnded = false;
@@ -113,6 +114,7 @@ export class CodexAppServerEventProjector {
     private readonly params: EmbeddedRunAttemptParams,
     private readonly threadId: string,
     private readonly turnId: string,
+    private readonly options: { streamAssistantDeltas?: boolean } = {},
   ) {}
 
   async handleNotification(notification: CodexServerNotification): Promise<void> {
@@ -323,6 +325,14 @@ export class CodexAppServerEventProjector {
     // Codex app-server can emit multiple agentMessage items per turn, including
     // intermediate coordination/progress prose. Keep those deltas internal until
     // turn completion chooses the last assistant item as the user-visible reply.
+  }
+
+  private async emitAssistantPartial(text: string): Promise<void> {
+    try {
+      await this.params.onPartialReply?.({ text });
+    } catch (error) {
+      embeddedAgentLog.debug("codex app-server assistant partial delivery failed", { error });
+    }
   }
 
   private async handleReasoningDelta(params: JsonObject): Promise<void> {
@@ -562,7 +572,19 @@ export class CodexAppServerEventProjector {
       this.emitToolResultOutput(item);
     }
     this.activeCompactionItemIds.clear();
+    if (this.options.streamAssistantDeltas) {
+      await this.emitResolvedAssistantPartial();
+    }
     await this.maybeEndReasoning();
+  }
+
+  private async emitResolvedAssistantPartial(): Promise<void> {
+    const text = this.resolveFinalAssistantText();
+    if (!text || text === this.lastEmittedAssistantPartialText) {
+      return;
+    }
+    this.lastEmittedAssistantPartialText = text;
+    await this.emitAssistantPartial(text);
   }
 
   private handleOutputDelta(params: JsonObject, toolName: string): void {

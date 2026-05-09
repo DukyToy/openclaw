@@ -327,7 +327,10 @@ function createThreadLifecycleAppServerOptions(): Parameters<
       headers: {},
     },
     requestTimeoutMs: 60_000,
+    dynamicToolTimeoutMs: 60_000,
     turnCompletionIdleTimeoutMs: 60_000,
+    turnTerminalIdleTimeoutMs: 600_000,
+    streamAssistantDeltas: false,
     approvalPolicy: "never",
     approvalsReviewer: "user",
     sandbox: "workspace-write",
@@ -726,6 +729,60 @@ describe("runCodexAppServerAttempt", () => {
     });
   });
 
+  it("resolves dynamic tool deadlines from per-call and tool-family budgets", () => {
+    const appServer = { dynamicToolTimeoutMs: 30_000 };
+
+    expect(
+      __testing.resolveCodexDynamicToolTimeoutMs({
+        appServer,
+        call: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "call-1",
+          tool: "image_generate",
+          arguments: { prompt: "slow", timeoutMs: 180_000 },
+        },
+      }),
+    ).toBe(180_000);
+
+    expect(
+      __testing.resolveCodexDynamicToolTimeoutMs({
+        appServer,
+        config: { agents: { defaults: { imageModel: { timeoutMs: 180_000 } } } } as never,
+        call: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "call-2",
+          tool: "image",
+          arguments: { prompt: "inspect" },
+        },
+      }),
+    ).toBe(180_000);
+
+    expect(
+      __testing.resolveCodexDynamicToolTimeoutMs({
+        appServer,
+        config: {
+          agents: { defaults: { imageGenerationModel: { timeoutMs: 900_000 } } },
+        } as never,
+        call: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "call-3",
+          tool: "image_generate",
+          arguments: { prompt: "slow" },
+        },
+      }),
+    ).toBe(600_000);
+
+    expect(
+      __testing.resolveCodexDynamicToolClientFallbackTimeoutMs({
+        appServer,
+        config: { agents: { defaults: { imageModel: { timeoutMs: 180_000 } } } } as never,
+      }),
+    ).toBe(180_000);
+  });
+
   it("returns a failed dynamic tool response when an app-server tool call exceeds the deadline", async () => {
     vi.useFakeTimers();
     let capturedSignal: AbortSignal | undefined;
@@ -1114,7 +1171,7 @@ describe("runCodexAppServerAttempt", () => {
     params.timeoutMs = 60_000;
 
     const run = runCodexAppServerAttempt(params, {
-      turnCompletionIdleTimeoutMs: 5,
+      turnCompletionIdleTimeoutMs: 200,
       turnTerminalIdleTimeoutMs: 5,
     });
     await vi.waitFor(() => expect(handleRequest).toBeTypeOf("function"), { interval: 1 });
@@ -1146,11 +1203,12 @@ describe("runCodexAppServerAttempt", () => {
         },
       },
     });
+    await notify(rateLimitsUpdated(Math.ceil(Date.now() / 1000) + 120));
 
     await expect(run).resolves.toMatchObject({
       aborted: true,
       timedOut: true,
-      promptError: "codex app-server turn idle timed out waiting for turn/completed",
+      promptError: "codex app-server turn idle timed out waiting for terminal event",
     });
     expect(warn).toHaveBeenCalledWith(
       "codex app-server turn idle timed out waiting for terminal event",
@@ -1180,13 +1238,15 @@ describe("runCodexAppServerAttempt", () => {
     );
     params.timeoutMs = 60_000;
 
-    const run = runCodexAppServerAttempt(params, { turnTerminalIdleTimeoutMs: 5 });
+    const run = runCodexAppServerAttempt(params, {
+      pluginConfig: { appServer: { turnTerminalIdleTimeoutMs: 5 } },
+    });
     await harness.waitForMethod("turn/start");
 
     await expect(run).resolves.toMatchObject({
       aborted: true,
       timedOut: true,
-      promptError: "codex app-server turn idle timed out waiting for turn/completed",
+      promptError: "codex app-server turn idle timed out waiting for terminal event",
     });
     await vi.waitFor(
       () =>
@@ -1453,6 +1513,46 @@ describe("runCodexAppServerAttempt", () => {
         sessionId: "session-1",
       }),
     );
+  });
+
+  it("streams Codex assistant deltas to partial replies when configured", async () => {
+    const sessionFile = path.join(tempDir, "session.jsonl");
+    const workspaceDir = path.join(tempDir, "workspace");
+    const harness = createStartedThreadHarness();
+    const params = createParams(sessionFile, workspaceDir);
+    params.onPartialReply = vi.fn();
+
+    const run = runCodexAppServerAttempt(params, {
+      pluginConfig: { appServer: { streamAssistantDeltas: true } },
+    });
+    await harness.waitForMethod("turn/start");
+    await harness.notify({
+      method: "item/agentMessage/delta",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        itemId: "msg-1",
+        delta: "partial ",
+      },
+    });
+    expect(params.onPartialReply).not.toHaveBeenCalled();
+    await harness.notify({
+      method: "item/agentMessage/delta",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        itemId: "msg-1",
+        delta: "answer",
+      },
+    });
+    expect(params.onPartialReply).not.toHaveBeenCalled();
+    await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+
+    await expect(run).resolves.toMatchObject({
+      assistantTexts: ["partial answer"],
+    });
+    expect(params.onPartialReply).toHaveBeenCalledTimes(1);
+    expect(params.onPartialReply).toHaveBeenCalledWith({ text: "partial answer" });
   });
 
   it("forwards Codex app-server verbose tool summaries and completed output", async () => {
@@ -4072,7 +4172,10 @@ describe("runCodexAppServerAttempt", () => {
         headers: { Authorization: "Bearer first" },
       },
       requestTimeoutMs: 60_000,
+      dynamicToolTimeoutMs: 60_000,
       turnCompletionIdleTimeoutMs: 5,
+      turnTerminalIdleTimeoutMs: 600_000,
+      streamAssistantDeltas: false,
       approvalPolicy: "never",
       approvalsReviewer: "user",
       sandbox: "workspace-write",
@@ -4087,7 +4190,10 @@ describe("runCodexAppServerAttempt", () => {
         headers: { Authorization: "Bearer second" },
       },
       requestTimeoutMs: 60_000,
+      dynamicToolTimeoutMs: 60_000,
       turnCompletionIdleTimeoutMs: 5,
+      turnTerminalIdleTimeoutMs: 600_000,
+      streamAssistantDeltas: false,
       approvalPolicy: "never",
       approvalsReviewer: "user",
       sandbox: "workspace-write",
@@ -4110,7 +4216,10 @@ describe("runCodexAppServerAttempt", () => {
         headers: {},
       },
       requestTimeoutMs: 60_000,
+      dynamicToolTimeoutMs: 60_000,
       turnCompletionIdleTimeoutMs: 60_000,
+      turnTerminalIdleTimeoutMs: 600_000,
+      streamAssistantDeltas: false,
       approvalPolicy: "on-request" as const,
       approvalsReviewer: "guardian_subagent" as const,
       sandbox: "danger-full-access" as const,
@@ -4205,7 +4314,10 @@ describe("runCodexAppServerAttempt", () => {
           headers: {},
         },
         requestTimeoutMs: 60_000,
+        dynamicToolTimeoutMs: 60_000,
         turnCompletionIdleTimeoutMs: 60_000,
+        turnTerminalIdleTimeoutMs: 600_000,
+        streamAssistantDeltas: false,
         approvalPolicy: "never",
         approvalsReviewer: "user",
         sandbox: "workspace-write",

@@ -63,20 +63,24 @@ async function createParams(): Promise<EmbeddedRunAttemptParams> {
 
 async function createProjector(
   params?: EmbeddedRunAttemptParams,
+  options?: { streamAssistantDeltas?: boolean },
 ): Promise<CodexAppServerEventProjector> {
   const resolvedParams = params ?? (await createParams());
-  return new CodexAppServerEventProjector(resolvedParams, THREAD_ID, TURN_ID);
+  return new CodexAppServerEventProjector(resolvedParams, THREAD_ID, TURN_ID, options);
 }
 
-async function createProjectorWithAssistantHooks() {
+async function createProjectorWithAssistantHooks(options?: { streamAssistantDeltas?: boolean }) {
   const onAssistantMessageStart = vi.fn();
   const onPartialReply = vi.fn();
   const params = await createParams();
-  const projector = await createProjector({
-    ...params,
-    onAssistantMessageStart,
-    onPartialReply,
-  });
+  const projector = await createProjector(
+    {
+      ...params,
+      onAssistantMessageStart,
+      onPartialReply,
+    },
+    options,
+  );
   return { onAssistantMessageStart, onPartialReply, projector };
 }
 
@@ -213,6 +217,25 @@ describe("CodexAppServerEventProjector", () => {
       totalTokens: 12,
     });
     expect(result.replayMetadata.replaySafe).toBe(true);
+  });
+
+  it("emits the resolved assistant snapshot when configured", async () => {
+    const { onAssistantMessageStart, onPartialReply, projector } =
+      await createProjectorWithAssistantHooks({ streamAssistantDeltas: true });
+
+    await projector.handleNotification(agentMessageDelta("hel"));
+    await projector.handleNotification(agentMessageDelta("lo"));
+    expect(onPartialReply).not.toHaveBeenCalled();
+    await projector.handleNotification(
+      turnCompleted([{ type: "agentMessage", id: "msg-1", text: "hello" }]),
+    );
+
+    const result = projector.buildResult(buildEmptyToolTelemetry());
+
+    expect(onAssistantMessageStart).toHaveBeenCalledTimes(1);
+    expect(onPartialReply).toHaveBeenCalledTimes(1);
+    expect(onPartialReply).toHaveBeenCalledWith({ text: "hello" });
+    expect(result.assistantTexts).toEqual(["hello"]);
   });
 
   it("does not treat cumulative-only token usage as fresh context usage", async () => {
@@ -462,6 +485,34 @@ describe("CodexAppServerEventProjector", () => {
       },
     ]);
     expect(JSON.stringify(result.messagesSnapshot)).not.toContain("checking thread context");
+  });
+
+  it("does not stream intermediate agentMessage items", async () => {
+    const { onPartialReply, projector } = await createProjectorWithAssistantHooks({
+      streamAssistantDeltas: true,
+    });
+
+    await projector.handleNotification(agentMessageDelta("checking private context", "msg-hidden"));
+    await projector.handleNotification(agentMessageDelta("final visible answer", "msg-final"));
+    expect(onPartialReply).not.toHaveBeenCalled();
+
+    await projector.handleNotification(
+      turnCompleted([
+        {
+          type: "agentMessage",
+          id: "msg-hidden",
+          text: "checking private context",
+        },
+        {
+          type: "agentMessage",
+          id: "msg-final",
+          text: "final visible answer",
+        },
+      ]),
+    );
+
+    expect(onPartialReply).toHaveBeenCalledTimes(1);
+    expect(onPartialReply).toHaveBeenCalledWith({ text: "final visible answer" });
   });
 
   it("ignores notifications for other turns", async () => {

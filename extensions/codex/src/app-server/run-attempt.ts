@@ -65,6 +65,10 @@ import {
 } from "./client.js";
 import { ensureCodexComputerUse } from "./computer-use.js";
 import {
+  DEFAULT_CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
+  MAX_CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
+  DEFAULT_CODEX_TURN_COMPLETION_IDLE_TIMEOUT_MS,
+  DEFAULT_CODEX_TURN_TERMINAL_IDLE_TIMEOUT_MS,
   readCodexPluginConfig,
   resolveCodexPluginsPolicy,
   resolveCodexAppServerRuntimeOptions,
@@ -132,10 +136,7 @@ import { mirrorCodexAppServerTranscript } from "./transcript-mirror.js";
 import { createCodexUserInputBridge } from "./user-input-bridge.js";
 import { filterToolsForVisionInputs } from "./vision-tools.js";
 
-const CODEX_DYNAMIC_TOOL_TIMEOUT_MS = 30_000;
 const CODEX_APP_SERVER_STARTUP_CONNECTION_CLOSE_MAX_ATTEMPTS = 3;
-const CODEX_TURN_COMPLETION_IDLE_TIMEOUT_MS = 60_000;
-const CODEX_TURN_TERMINAL_IDLE_TIMEOUT_MS = 30 * 60_000;
 const CODEX_STEER_ALL_DEBOUNCE_MS = 500;
 const LOG_FIELD_MAX_LENGTH = 160;
 const CODEX_NATIVE_PROJECT_DOC_BASENAMES = new Set(["agents.md"]);
@@ -716,6 +717,12 @@ export async function runCodexAppServerAttempt(
             startupAuthProfileId,
             agentDir,
             params.config,
+            {
+              dynamicToolServerRequestTimeoutMs: resolveCodexDynamicToolClientFallbackTimeoutMs({
+                appServer,
+                config: params.config,
+              }),
+            },
           );
           attemptedClient = startupClient;
           startupClientForCleanup = startupClient;
@@ -847,7 +854,7 @@ export async function runCodexAppServerAttempt(
     options.turnCompletionIdleTimeoutMs ?? appServer.turnCompletionIdleTimeoutMs,
   );
   const turnTerminalIdleTimeoutMs = resolveCodexTurnTerminalIdleTimeoutMs(
-    options.turnTerminalIdleTimeoutMs,
+    options.turnTerminalIdleTimeoutMs ?? appServer.turnTerminalIdleTimeoutMs,
   );
   let turnCompletionIdleTimer: ReturnType<typeof setTimeout> | undefined;
   let turnCompletionIdleWatchArmed = false;
@@ -928,7 +935,7 @@ export async function runCodexAppServerAttempt(
     timedOut = true;
     turnCompletionIdleTimedOut = true;
     turnCompletionIdleTimeoutMessage =
-      "codex app-server turn idle timed out waiting for turn/completed";
+      "codex app-server turn idle timed out waiting for terminal event";
     projector?.markTimedOut();
     trajectoryRecorder?.recordEvent("turn.terminal_idle_timeout", {
       threadId: thread.threadId,
@@ -1039,19 +1046,20 @@ export async function runCodexAppServerAttempt(
   };
 
   const handleNotification = async (notification: CodexServerNotification) => {
-    touchTurnCompletionActivity(`notification:${notification.method}`, {
-      details: describeNotificationActivity(notification),
-    });
+    const isCurrentTurnNotification = turnId
+      ? isTurnNotification(notification.params, thread.threadId, turnId)
+      : false;
+    const isLowSignalAccountNotification = notification.method.startsWith("account/");
+    if (!isLowSignalAccountNotification && (!turnId || isCurrentTurnNotification)) {
+      touchTurnCompletionActivity(`notification:${notification.method}`, {
+        details: describeNotificationActivity(notification),
+      });
+    }
     userInputBridge?.handleNotification(notification);
     if (!projector || !turnId) {
       pendingNotifications.push(notification);
       return;
     }
-    const isCurrentTurnNotification = isTurnNotification(
-      notification.params,
-      thread.threadId,
-      turnId,
-    );
     if (isCurrentTurnNotification && notification.method === "error") {
       if (isRetryableErrorNotification(notification.params)) {
         disarmTurnCompletionIdleWatch();
@@ -1175,18 +1183,23 @@ export async function runCodexAppServerAttempt(
           ...(toolArgs ? { args: toolArgs } : {}),
         },
       });
+      const dynamicToolTimeoutMs = resolveCodexDynamicToolTimeoutMs({
+        call,
+        appServer,
+        config: params.config,
+      });
       const response = await handleDynamicToolCallWithTimeout({
         call,
         toolBridge,
         signal: runAbortController.signal,
-        timeoutMs: CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
+        timeoutMs: dynamicToolTimeoutMs,
         onTimeout: () => {
           trajectoryRecorder?.recordEvent("tool.timeout", {
             threadId: call.threadId,
             turnId: call.turnId,
             toolCallId: call.callId,
             name: call.tool,
-            timeoutMs: CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
+            timeoutMs: dynamicToolTimeoutMs,
           });
         },
       });
@@ -1331,7 +1344,9 @@ export async function runCodexAppServerAttempt(
     prompt: promptBuild.prompt,
     imagesCount: params.images?.length ?? 0,
   });
-  projector = new CodexAppServerEventProjector(params, thread.threadId, activeTurnId);
+  projector = new CodexAppServerEventProjector(params, thread.threadId, activeTurnId, {
+    streamAssistantDeltas: appServer.streamAssistantDeltas,
+  });
   emitLifecycleStart();
   const activeProjector = projector;
   for (const notification of pendingNotifications.splice(0)) {
@@ -1544,6 +1559,80 @@ export async function runCodexAppServerAttempt(
   }
 }
 
+function resolveCodexDynamicToolTimeoutMs(params: {
+  call: CodexDynamicToolCallParams;
+  appServer: Pick<CodexAppServerRuntimeOptions, "dynamicToolTimeoutMs">;
+  config?: EmbeddedRunAttemptParams["config"];
+}): number {
+  return normalizeCodexDynamicToolTimeoutMs(
+    readDynamicToolCallArgumentTimeoutMs(params.call.arguments) ??
+      readConfiguredCodexDynamicToolTimeoutMs(params.call.tool, params.config) ??
+      params.appServer.dynamicToolTimeoutMs,
+  );
+}
+
+function resolveCodexDynamicToolClientFallbackTimeoutMs(params: {
+  appServer: Pick<CodexAppServerRuntimeOptions, "dynamicToolTimeoutMs">;
+  config?: EmbeddedRunAttemptParams["config"];
+}): number {
+  const defaults = params.config?.agents?.defaults;
+  return normalizeCodexDynamicToolTimeoutMs(
+    Math.max(
+      params.appServer.dynamicToolTimeoutMs,
+      readAgentModelTimeoutMs(defaults?.imageModel) ?? 0,
+      readAgentModelTimeoutMs(defaults?.imageGenerationModel) ?? 0,
+      readAgentModelTimeoutMs(defaults?.videoGenerationModel) ?? 0,
+      readAgentModelTimeoutMs(defaults?.musicGenerationModel) ?? 0,
+    ),
+  );
+}
+
+function readConfiguredCodexDynamicToolTimeoutMs(
+  tool: string,
+  config?: EmbeddedRunAttemptParams["config"],
+): number | undefined {
+  const defaults = config?.agents?.defaults;
+  switch (normalizeCodexDynamicToolName(tool)) {
+    case "image":
+      return readAgentModelTimeoutMs(defaults?.imageModel);
+    case "image_generate":
+      return readAgentModelTimeoutMs(defaults?.imageGenerationModel);
+    case "video_generate":
+      return readAgentModelTimeoutMs(defaults?.videoGenerationModel);
+    case "music_generate":
+      return readAgentModelTimeoutMs(defaults?.musicGenerationModel);
+    default:
+      return undefined;
+  }
+}
+
+function readDynamicToolCallArgumentTimeoutMs(args: JsonValue | undefined): number | undefined {
+  if (!isJsonObject(args)) {
+    return undefined;
+  }
+  const timeoutMs = args.timeoutMs;
+  return typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : undefined;
+}
+
+function readAgentModelTimeoutMs(model: unknown): number | undefined {
+  if (!model || typeof model !== "object" || Array.isArray(model)) {
+    return undefined;
+  }
+  const timeoutMs = (model as { timeoutMs?: unknown }).timeoutMs;
+  return typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.floor(timeoutMs)
+    : undefined;
+}
+
+function normalizeCodexDynamicToolTimeoutMs(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return DEFAULT_CODEX_DYNAMIC_TOOL_TIMEOUT_MS;
+  }
+  return Math.min(MAX_CODEX_DYNAMIC_TOOL_TIMEOUT_MS, Math.max(1, Math.floor(value)));
+}
+
 async function handleDynamicToolCallWithTimeout(params: {
   call: CodexDynamicToolCallParams;
   toolBridge: Pick<CodexDynamicToolBridge, "handleToolCall">;
@@ -1568,7 +1657,10 @@ async function handleDynamicToolCallWithTimeout(params: {
     resolveAbort = resolve;
   });
   const timeoutPromise = new Promise<CodexDynamicToolCallResponse>((resolve) => {
-    const timeoutMs = Math.max(1, Math.min(CODEX_DYNAMIC_TOOL_TIMEOUT_MS, params.timeoutMs));
+    const timeoutMs =
+      typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
+        ? Math.max(1, Math.floor(params.timeoutMs))
+        : DEFAULT_CODEX_DYNAMIC_TOOL_TIMEOUT_MS;
     timeout = setTimeout(() => {
       timedOut = true;
       const timeoutDetails = formatDynamicToolTimeoutDetails({ call: params.call, timeoutMs });
@@ -1892,20 +1984,20 @@ async function withCodexStartupTimeout<T>(params: {
 
 function resolveCodexTurnCompletionIdleTimeoutMs(value: number | undefined): number {
   if (value === undefined) {
-    return CODEX_TURN_COMPLETION_IDLE_TIMEOUT_MS;
+    return DEFAULT_CODEX_TURN_COMPLETION_IDLE_TIMEOUT_MS;
   }
   if (!Number.isFinite(value)) {
-    return CODEX_TURN_COMPLETION_IDLE_TIMEOUT_MS;
+    return DEFAULT_CODEX_TURN_COMPLETION_IDLE_TIMEOUT_MS;
   }
   return Math.max(1, Math.floor(value));
 }
 
 function resolveCodexTurnTerminalIdleTimeoutMs(value: number | undefined): number {
   if (value === undefined) {
-    return CODEX_TURN_TERMINAL_IDLE_TIMEOUT_MS;
+    return DEFAULT_CODEX_TURN_TERMINAL_IDLE_TIMEOUT_MS;
   }
   if (!Number.isFinite(value)) {
-    return CODEX_TURN_TERMINAL_IDLE_TIMEOUT_MS;
+    return DEFAULT_CODEX_TURN_TERMINAL_IDLE_TIMEOUT_MS;
   }
   return Math.max(1, Math.floor(value));
 }
@@ -2246,14 +2338,16 @@ function handleApprovalRequest(params: {
 }
 
 export const __testing = {
-  CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
-  CODEX_TURN_COMPLETION_IDLE_TIMEOUT_MS,
-  CODEX_TURN_TERMINAL_IDLE_TIMEOUT_MS,
+  CODEX_DYNAMIC_TOOL_TIMEOUT_MS: DEFAULT_CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
+  CODEX_TURN_COMPLETION_IDLE_TIMEOUT_MS: DEFAULT_CODEX_TURN_COMPLETION_IDLE_TIMEOUT_MS,
+  CODEX_TURN_TERMINAL_IDLE_TIMEOUT_MS: DEFAULT_CODEX_TURN_TERMINAL_IDLE_TIMEOUT_MS,
   buildCodexNativeHookRelayId,
   applyCodexDynamicToolProfile,
   buildDynamicTools,
   filterCodexDynamicToolsForAllowlist,
   filterToolsForVisionInputs,
+  resolveCodexDynamicToolClientFallbackTimeoutMs,
+  resolveCodexDynamicToolTimeoutMs,
   handleDynamicToolCallWithTimeout,
   resolveCodexPluginAppCacheEndpoint,
   resolveOpenClawCodingToolsSessionKeys,
