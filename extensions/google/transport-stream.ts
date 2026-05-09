@@ -454,10 +454,11 @@ function convertGoogleMessages(model: GoogleTransportModel, context: Context) {
         }
         if (block.type === "toolCall") {
           const thoughtSignature =
-            (isSameProviderAndModel ? block.thoughtSignature : undefined) ??
-            (requiresToolCallThoughtSignature(model.id)
-              ? GEMINI_THOUGHT_SIGNATURE_VALIDATOR_SKIP
-              : undefined);
+            typeof block.thoughtSignature === "string" && block.thoughtSignature.trim()
+              ? block.thoughtSignature
+              : requiresToolCallThoughtSignature(model.id)
+                ? GEMINI_THOUGHT_SIGNATURE_VALIDATOR_SKIP
+                : undefined;
           parts.push({
             functionCall: {
               name: block.name,

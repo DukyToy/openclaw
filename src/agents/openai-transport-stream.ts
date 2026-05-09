@@ -1927,7 +1927,7 @@ function injectToolCallThoughtSignatures(
         if (!isSameRoute && !fallbackSig) {
           continue;
         }
-        sigById.set(id, isSameRoute ? sig : (fallbackSig ?? sig));
+        sigById.set(id, sig);
       }
     }
   }

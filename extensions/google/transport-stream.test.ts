@@ -4,6 +4,8 @@ import path from "node:path";
 import type { Model } from "@mariozechner/pi-ai";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+const GOOGLE_THOUGHT_SIGNATURE_SENTINEL = "skip_thought_signature_validator";
+
 const { buildGuardedModelFetchMock, guardedFetchMock } = vi.hoisted(() => ({
   buildGuardedModelFetchMock: vi.fn(),
   guardedFetchMock: vi.fn(),
@@ -658,19 +660,14 @@ describe("google transport stream", () => {
     });
   });
 
-  it("uses Gemini skip-validator thought signatures for cross-provider tool-call replay", () => {
-    const model = buildGeminiModel({
-      id: "gemini-3.1-pro-preview",
-      name: "Gemini 3.1 Pro Preview",
-    });
-
-    const params = buildGoogleGenerativeAiParams(model, {
+  it("replays cross-model Gemini tool call thought signatures", () => {
+    const params = buildGoogleGenerativeAiParams(buildGeminiModel({ id: "gemini-3-pro-preview" }), {
       messages: [
         {
           role: "assistant",
-          provider: "anthropic",
-          api: "anthropic-messages",
-          model: "claude-opus-4-7",
+          provider: "google",
+          api: "google-generative-ai",
+          model: "gemini-3-flash-preview",
           stopReason: "toolUse",
           timestamp: 0,
           content: [
@@ -679,6 +676,7 @@ describe("google transport stream", () => {
               id: "call_1",
               name: "lookup",
               arguments: { q: "hello" },
+              thoughtSignature: "call_sig_1",
             },
           ],
         },
@@ -689,47 +687,37 @@ describe("google transport stream", () => {
       role: "model",
       parts: [
         {
-          thoughtSignature: "skip_thought_signature_validator",
+          thoughtSignature: "call_sig_1",
           functionCall: { name: "lookup", args: { q: "hello" } },
         },
       ],
     });
   });
 
-  it("does not trust cross-provider tool-call thought signatures for non-Gemini-3 models", () => {
-    const model = buildGeminiModel({
-      id: "gemini-2.5-pro",
-      name: "Gemini 2.5 Pro",
-    });
-
-    const params = buildGoogleGenerativeAiParams(model, {
+  it("adds the Gemini skip-validator sentinel when replaying unsigned tool calls", () => {
+    const params = buildGoogleGenerativeAiParams(buildGeminiModel({ id: "gemini-3-pro-preview" }), {
       messages: [
         {
           role: "assistant",
-          provider: "anthropic",
-          api: "anthropic-messages",
-          model: "claude-opus-4-7",
+          provider: "openai",
+          api: "openai-responses",
+          model: "gpt-5.4",
           stopReason: "toolUse",
           timestamp: 0,
-          content: [
-            {
-              type: "toolCall",
-              id: "call_1",
-              name: "lookup",
-              arguments: { q: "hello" },
-              thoughtSignature: "foreign_sig",
-            },
-          ],
+          content: [{ type: "toolCall", id: "call_1", name: "lookup", arguments: {} }],
         },
       ],
     } as never);
 
     expect(params.contents[0]).toMatchObject({
       role: "model",
-      parts: [{ functionCall: { name: "lookup", args: { q: "hello" } } }],
+      parts: [
+        {
+          thoughtSignature: GOOGLE_THOUGHT_SIGNATURE_SENTINEL,
+          functionCall: { name: "lookup", args: {} },
+        },
+      ],
     });
-    expect(JSON.stringify(params.contents)).not.toContain("foreign_sig");
-    expect(JSON.stringify(params.contents)).not.toContain("skip_thought_signature_validator");
   });
 
   it("builds direct Gemini payloads without negative fallback thinking budgets", () => {

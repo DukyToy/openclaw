@@ -45,7 +45,7 @@ export function transformTransportMessages(
     targetModel: Model<Api>,
     source: { provider: string; api: Api; model: string },
   ) => string,
-  options?: { preserveCrossModelToolCallThoughtSignature?: boolean },
+  _options?: { preserveCrossModelToolCallThoughtSignature?: boolean },
 ): Context["messages"] {
   const allowSyntheticToolResults = defaultAllowSyntheticToolResults(model.api);
   const syntheticToolResultText = CODEX_STYLE_ABORTED_OUTPUT_APIS.has(model.api)
@@ -95,14 +95,6 @@ export function transformTransportMessages(
         continue;
       }
       let normalizedToolCall = block;
-      if (
-        !isSameModel &&
-        block.thoughtSignature &&
-        options?.preserveCrossModelToolCallThoughtSignature !== true
-      ) {
-        normalizedToolCall = { ...normalizedToolCall };
-        delete normalizedToolCall.thoughtSignature;
-      }
       if (!isSameModel && normalizeToolCallId) {
         const normalizedId = normalizeToolCallId(block.id, model, msg);
         if (normalizedId !== block.id) {
