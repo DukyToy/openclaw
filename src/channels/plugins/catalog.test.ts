@@ -22,9 +22,10 @@ describe("channel plugin catalog", () => {
       expect.objectContaining({
         id: "yuanbao",
         pluginId: "openclaw-plugin-yuanbao",
-        trustedSourceLinkedOfficialInstall: true,
+        origin: "global",
         install: expect.objectContaining({
-          npmSpec: "openclaw-plugin-yuanbao@2.13.0",
+          npmSpec: "openclaw-plugin-yuanbao",
+          defaultChoice: "npm",
         }),
       }),
     );
