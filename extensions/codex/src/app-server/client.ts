@@ -2,6 +2,7 @@ import { createInterface, type Interface as ReadlineInterface } from "node:readl
 import { embeddedAgentLog, OPENCLAW_VERSION } from "openclaw/plugin-sdk/agent-harness-runtime";
 import {
   DEFAULT_CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
+  MAX_CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
   resolveCodexAppServerRuntimeOptions,
   type CodexAppServerStartOptions,
 } from "./config.js";
@@ -412,7 +413,11 @@ export class CodexAppServerClient {
   private async runServerRequestHandlers(
     request: Required<Pick<RpcRequest, "id" | "method">> & { params?: JsonValue },
   ): Promise<JsonValue | undefined> {
-    const timeoutResponse = timeoutServerRequestResponse(request);
+    const timeoutMs = resolveServerRequestTimeoutMs(
+      request,
+      this.dynamicToolServerRequestTimeoutMs,
+    );
+    const timeoutResponse = timeoutServerRequestResponse(request, timeoutMs);
     if (!timeoutResponse) {
       return await this.runServerRequestHandlersWithoutTimeout(request);
     }
@@ -422,7 +427,6 @@ export class CodexAppServerClient {
       return await Promise.race([
         this.runServerRequestHandlersWithoutTimeout(request),
         new Promise<JsonValue>((resolve) => {
-          const timeoutMs = this.dynamicToolServerRequestTimeoutMs;
           timeout = setTimeout(() => {
             embeddedAgentLog.warn("codex app-server server request timed out", {
               id: request.id,
@@ -532,6 +536,27 @@ function defaultServerRequestResponse(
   return {};
 }
 
+function resolveServerRequestTimeoutMs(
+  request: Required<Pick<RpcRequest, "id" | "method">> & { params?: JsonValue },
+  fallbackMs: number,
+): number {
+  return normalizePositiveTimeoutMs(readDynamicToolRequestTimeoutMs(request.params), fallbackMs);
+}
+
+function readDynamicToolRequestTimeoutMs(params: JsonValue | undefined): number | undefined {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    return undefined;
+  }
+  const args = (params as { arguments?: JsonValue }).arguments;
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return undefined;
+  }
+  const timeoutMs = (args as { timeoutMs?: unknown }).timeoutMs;
+  return typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : undefined;
+}
+
 function timeoutServerRequestResponse(
   request: Required<Pick<RpcRequest, "id" | "method">> & { params?: JsonValue },
   timeoutMs = CODEX_DYNAMIC_TOOL_SERVER_REQUEST_TIMEOUT_MS,
@@ -551,10 +576,19 @@ function timeoutServerRequestResponse(
 }
 
 function normalizePositiveTimeoutMs(value: number | undefined, fallback: number): number {
+  const normalizedFallback = Math.min(
+    MAX_CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
+    Math.max(
+      1,
+      Math.floor(
+        Number.isFinite(fallback) ? fallback : CODEX_DYNAMIC_TOOL_SERVER_REQUEST_TIMEOUT_MS,
+      ),
+    ),
+  );
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    return fallback;
+    return normalizedFallback;
   }
-  return Math.max(1, Math.floor(value));
+  return Math.min(MAX_CODEX_DYNAMIC_TOOL_TIMEOUT_MS, Math.max(1, Math.floor(value)));
 }
 
 function assertSupportedCodexAppServerVersion(response: CodexInitializeResponse): void {
@@ -700,4 +734,5 @@ export const __testing = {
   closeCodexAppServerTransportAndWait,
   CODEX_DYNAMIC_TOOL_SERVER_REQUEST_TIMEOUT_MS,
   redactCodexAppServerLinePreview,
+  resolveServerRequestTimeoutMs,
 } as const;

@@ -66,6 +66,7 @@ import {
 import { ensureCodexComputerUse } from "./computer-use.js";
 import {
   DEFAULT_CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
+  MAX_CODEX_DYNAMIC_TOOL_TIMEOUT_MS,
   DEFAULT_CODEX_TURN_COMPLETION_IDLE_TIMEOUT_MS,
   DEFAULT_CODEX_TURN_TERMINAL_IDLE_TIMEOUT_MS,
   readCodexPluginConfig,
@@ -716,7 +717,12 @@ export async function runCodexAppServerAttempt(
             startupAuthProfileId,
             agentDir,
             params.config,
-            { dynamicToolServerRequestTimeoutMs: appServer.dynamicToolTimeoutMs },
+            {
+              dynamicToolServerRequestTimeoutMs: resolveCodexDynamicToolClientFallbackTimeoutMs({
+                appServer,
+                config: params.config,
+              }),
+            },
           );
           attemptedClient = startupClient;
           startupClientForCleanup = startupClient;
@@ -1040,19 +1046,20 @@ export async function runCodexAppServerAttempt(
   };
 
   const handleNotification = async (notification: CodexServerNotification) => {
-    touchTurnCompletionActivity(`notification:${notification.method}`, {
-      details: describeNotificationActivity(notification),
-    });
+    const isCurrentTurnNotification = turnId
+      ? isTurnNotification(notification.params, thread.threadId, turnId)
+      : false;
+    const isLowSignalAccountNotification = notification.method.startsWith("account/");
+    if (!isLowSignalAccountNotification && (!turnId || isCurrentTurnNotification)) {
+      touchTurnCompletionActivity(`notification:${notification.method}`, {
+        details: describeNotificationActivity(notification),
+      });
+    }
     userInputBridge?.handleNotification(notification);
     if (!projector || !turnId) {
       pendingNotifications.push(notification);
       return;
     }
-    const isCurrentTurnNotification = isTurnNotification(
-      notification.params,
-      thread.threadId,
-      turnId,
-    );
     if (isCurrentTurnNotification && notification.method === "error") {
       if (isRetryableErrorNotification(notification.params)) {
         disarmTurnCompletionIdleWatch();
@@ -1176,18 +1183,23 @@ export async function runCodexAppServerAttempt(
           ...(toolArgs ? { args: toolArgs } : {}),
         },
       });
+      const dynamicToolTimeoutMs = resolveCodexDynamicToolTimeoutMs({
+        call,
+        appServer,
+        config: params.config,
+      });
       const response = await handleDynamicToolCallWithTimeout({
         call,
         toolBridge,
         signal: runAbortController.signal,
-        timeoutMs: appServer.dynamicToolTimeoutMs,
+        timeoutMs: dynamicToolTimeoutMs,
         onTimeout: () => {
           trajectoryRecorder?.recordEvent("tool.timeout", {
             threadId: call.threadId,
             turnId: call.turnId,
             toolCallId: call.callId,
             name: call.tool,
-            timeoutMs: appServer.dynamicToolTimeoutMs,
+            timeoutMs: dynamicToolTimeoutMs,
           });
         },
       });
@@ -1545,6 +1557,80 @@ export async function runCodexAppServerAttempt(
     steeringQueue?.cancel();
     clearActiveEmbeddedRun(params.sessionId, handle, params.sessionKey);
   }
+}
+
+function resolveCodexDynamicToolTimeoutMs(params: {
+  call: CodexDynamicToolCallParams;
+  appServer: Pick<CodexAppServerRuntimeOptions, "dynamicToolTimeoutMs">;
+  config?: EmbeddedRunAttemptParams["config"];
+}): number {
+  return normalizeCodexDynamicToolTimeoutMs(
+    readDynamicToolCallArgumentTimeoutMs(params.call.arguments) ??
+      readConfiguredCodexDynamicToolTimeoutMs(params.call.tool, params.config) ??
+      params.appServer.dynamicToolTimeoutMs,
+  );
+}
+
+function resolveCodexDynamicToolClientFallbackTimeoutMs(params: {
+  appServer: Pick<CodexAppServerRuntimeOptions, "dynamicToolTimeoutMs">;
+  config?: EmbeddedRunAttemptParams["config"];
+}): number {
+  const defaults = params.config?.agents?.defaults;
+  return normalizeCodexDynamicToolTimeoutMs(
+    Math.max(
+      params.appServer.dynamicToolTimeoutMs,
+      readAgentModelTimeoutMs(defaults?.imageModel) ?? 0,
+      readAgentModelTimeoutMs(defaults?.imageGenerationModel) ?? 0,
+      readAgentModelTimeoutMs(defaults?.videoGenerationModel) ?? 0,
+      readAgentModelTimeoutMs(defaults?.musicGenerationModel) ?? 0,
+    ),
+  );
+}
+
+function readConfiguredCodexDynamicToolTimeoutMs(
+  tool: string,
+  config?: EmbeddedRunAttemptParams["config"],
+): number | undefined {
+  const defaults = config?.agents?.defaults;
+  switch (normalizeCodexDynamicToolName(tool)) {
+    case "image":
+      return readAgentModelTimeoutMs(defaults?.imageModel);
+    case "image_generate":
+      return readAgentModelTimeoutMs(defaults?.imageGenerationModel);
+    case "video_generate":
+      return readAgentModelTimeoutMs(defaults?.videoGenerationModel);
+    case "music_generate":
+      return readAgentModelTimeoutMs(defaults?.musicGenerationModel);
+    default:
+      return undefined;
+  }
+}
+
+function readDynamicToolCallArgumentTimeoutMs(args: JsonValue | undefined): number | undefined {
+  if (!isJsonObject(args)) {
+    return undefined;
+  }
+  const timeoutMs = args.timeoutMs;
+  return typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : undefined;
+}
+
+function readAgentModelTimeoutMs(model: unknown): number | undefined {
+  if (!model || typeof model !== "object" || Array.isArray(model)) {
+    return undefined;
+  }
+  const timeoutMs = (model as { timeoutMs?: unknown }).timeoutMs;
+  return typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.floor(timeoutMs)
+    : undefined;
+}
+
+function normalizeCodexDynamicToolTimeoutMs(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return DEFAULT_CODEX_DYNAMIC_TOOL_TIMEOUT_MS;
+  }
+  return Math.min(MAX_CODEX_DYNAMIC_TOOL_TIMEOUT_MS, Math.max(1, Math.floor(value)));
 }
 
 async function handleDynamicToolCallWithTimeout(params: {
@@ -2260,6 +2346,8 @@ export const __testing = {
   buildDynamicTools,
   filterCodexDynamicToolsForAllowlist,
   filterToolsForVisionInputs,
+  resolveCodexDynamicToolClientFallbackTimeoutMs,
+  resolveCodexDynamicToolTimeoutMs,
   handleDynamicToolCallWithTimeout,
   resolveCodexPluginAppCacheEndpoint,
   resolveOpenClawCodingToolsSessionKeys,

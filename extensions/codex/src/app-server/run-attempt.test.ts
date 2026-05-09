@@ -729,6 +729,60 @@ describe("runCodexAppServerAttempt", () => {
     });
   });
 
+  it("resolves dynamic tool deadlines from per-call and tool-family budgets", () => {
+    const appServer = { dynamicToolTimeoutMs: 30_000 };
+
+    expect(
+      __testing.resolveCodexDynamicToolTimeoutMs({
+        appServer,
+        call: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "call-1",
+          tool: "image_generate",
+          arguments: { prompt: "slow", timeoutMs: 180_000 },
+        },
+      }),
+    ).toBe(180_000);
+
+    expect(
+      __testing.resolveCodexDynamicToolTimeoutMs({
+        appServer,
+        config: { agents: { defaults: { imageModel: { timeoutMs: 180_000 } } } } as never,
+        call: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "call-2",
+          tool: "image",
+          arguments: { prompt: "inspect" },
+        },
+      }),
+    ).toBe(180_000);
+
+    expect(
+      __testing.resolveCodexDynamicToolTimeoutMs({
+        appServer,
+        config: {
+          agents: { defaults: { imageGenerationModel: { timeoutMs: 900_000 } } },
+        } as never,
+        call: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "call-3",
+          tool: "image_generate",
+          arguments: { prompt: "slow" },
+        },
+      }),
+    ).toBe(600_000);
+
+    expect(
+      __testing.resolveCodexDynamicToolClientFallbackTimeoutMs({
+        appServer,
+        config: { agents: { defaults: { imageModel: { timeoutMs: 180_000 } } } } as never,
+      }),
+    ).toBe(180_000);
+  });
+
   it("returns a failed dynamic tool response when an app-server tool call exceeds the deadline", async () => {
     vi.useFakeTimers();
     let capturedSignal: AbortSignal | undefined;
@@ -1149,6 +1203,7 @@ describe("runCodexAppServerAttempt", () => {
         },
       },
     });
+    await notify(rateLimitsUpdated(Math.ceil(Date.now() / 1000) + 120));
 
     await expect(run).resolves.toMatchObject({
       aborted: true,
