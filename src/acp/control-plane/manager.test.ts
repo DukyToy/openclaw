@@ -531,6 +531,47 @@ describe("AcpSessionManager", () => {
     );
   });
 
+  it("emits agent:turn:end after terminal ACP events are delivered", async () => {
+    const runtimeState = createRuntime();
+    runtimeState.runTurn.mockImplementation(async function* () {
+      yield { type: "text_delta" as const, text: "remember this", stream: "content" as const };
+      yield { type: "done" as const };
+    });
+    hoisted.requireAcpRuntimeBackendMock.mockReturnValue({
+      id: "acpx",
+      runtime: runtimeState.runtime,
+    });
+    hoisted.readAcpSessionEntryMock.mockReturnValue({
+      sessionKey: "agent:codex:acp:session-1",
+      storeSessionKey: "agent:codex:acp:session-1",
+      acp: readySessionMeta(),
+    });
+
+    const order: string[] = [];
+    registerInternalHook("agent:turn:end", () => {
+      order.push("hook");
+    });
+
+    const manager = new AcpSessionManager();
+    await manager.runTurn({
+      cfg: baseCfg,
+      sessionKey: "agent:codex:acp:session-1",
+      text: "hello",
+      mode: "prompt",
+      requestId: "turn-end-after-events",
+      onEvent: async (event) => {
+        order.push(`event:${event.type}`);
+        await Promise.resolve();
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(order).toContain("hook");
+    });
+
+    expect(order).toEqual(["event:text_delta", "event:done", "hook"]);
+  });
+
   it("emits agent:turn:end after a failed ACP turn", async () => {
     const runtimeState = createRuntime();
     runtimeState.runTurn.mockImplementation(async function* () {
