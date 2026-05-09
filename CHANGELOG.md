@@ -199,6 +199,7 @@ Docs: https://docs.openclaw.ai
 
 ### Fixes
 
+- CLI/message: honor `--limit` when rendering `message read`, `message pins`, and `message search` output instead of capping the displayed table at 25 rows, and surface a muted hint below the table when the payload has more rows than were displayed, exposes a provider cursor (`hasMore`/`nextBatch`/`@odata.nextLink`), or fills the requested limit so older history may exist. Default behavior is unchanged when no `--limit` is supplied. Fixes #71452. Thanks @pahuchi-joe.
 - Discord: preserve username target resolution for Discord outbound sends. (#79076) Thanks @vincentkoc.
 - Gateway/sessions: rotate generated transcript paths when gateway sessions reset, complementing the daily-rollover transcript persistence. (#79076) Thanks @vincentkoc.
 - Dependencies: pin the transitive `fast-uri` production dependency to `3.1.2` so the production dependency audit no longer resolves the vulnerable `<=3.1.1` range. Thanks @shakkernerd.
